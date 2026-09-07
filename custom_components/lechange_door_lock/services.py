@@ -782,27 +782,39 @@ async def async_doorfront_snapshot(call: ServiceCall):
     if osd in ("on", "off"):
         overrides["osd"] = osd == "on"
 
-    jpeg = await media.async_cloud_snapshot(
+    captures = await media.async_doorfront_captures(
         force=bool(call.data["force"]),
         want_channels=overrides.get("channels"),
         want_layout=overrides.get("layout"),
         want_osd=overrides.get("osd"),
     )
-    if not jpeg:
+    if not captures:
         raise HomeAssistantError(
             "门外截图失败: 设备可能休眠/未配置安全码/ffmpeg 不可用(详见日志)"
         )
-    url = None
-    if call.data.get("filename"):
+    # 落盘: filename 参数为基准名; 单摄单图多通道 → 追加 _ch{ch} 区分
+    base = str(call.data.get("filename") or "").strip()
+    urls: list[str] = []
+    for ch, jpeg in captures:
+        if not base:
+            continue
+        fname = base
+        if ch and len(captures) > 1:
+            stem, dot, ext = base.rpartition(".")
+            fname = f"{stem}_ch{ch}{dot}{ext}" if dot else f"{base}_ch{ch}"
         url = await hass.async_add_executor_job(
-            _save_www, hass, call.data["filename"], jpeg, image=True, device_id=device_id
+            _save_www, hass, fname, jpeg, image=True, device_id=device_id
         )
+        if url:
+            urls.append(url)
+    url = urls[-1] if urls else None
     _fire_event(
         hass,
         "doorfront_snapshot",
         device_id,
-        size=len(jpeg),
+        size=sum(len(jpeg) for _ch, jpeg in captures),
         url=url,
+        urls=urls,
         channels=call.data.get("channels", ""),
         layout=call.data.get("layout", ""),
     )

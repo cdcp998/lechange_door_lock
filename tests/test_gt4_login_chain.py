@@ -93,6 +93,30 @@ def test_build_gt4_html_uses_gt4_js_component():
         assert field in html
 
 
+def test_build_gt4_html_binds_show_captcha():
+    """回归(实测: 页面打开但滑块永不出现): GT4 product=bind 模式组件默认
+    隐藏, 必须显式 showCaptcha() 弹出; appendTo 是 GT3 API, GT4 无此方法
+    — 残留调用会静默报错并让页面停在"正在加载"状态."""
+    html = gt4_helper.build_gt4_html("a", "b", "http://x/gt4")
+    assert "captcha.showCaptcha()" in html          # onReady 自动弹出
+    assert "captcha.appendTo(" not in html          # GT3 API 残留
+    assert 'getElementById("showBtn")' in html      # 手动弹出兜底按钮
+
+
+def test_build_gt4_html_gets_validate_via_getvalidate():
+    """回归(实测: onSuccess 回调参数在部分 gcaptcha4.js 版本为 undefined,
+    "Cannot read properties of undefined (reading 'lot_number')" → fetch
+    不执行 → HA 侧永远 gt4_not_done): 必须用 captcha.getValidate() 兜底
+    取结果, 且四元组缺失时给出页面可见的提示."""
+    html = gt4_helper.build_gt4_html("a", "b", "http://x/gt4")
+    assert "captcha.getValidate()" in html          # 正规取值姿势
+    assert "res = obj || captcha.getValidate()" in html
+    # 结果不完整 → 页面提示, 不发半截请求
+    assert "请点击下方按钮重新验证" in html
+    # 回传链整体 try/catch, 异常可见
+    assert "回传处理异常" in html
+
+
 def test_build_gt4_html_usage_reaches_page():
     """usage 必须注入页面并回传 — CheckGeeTest4 与 GetValidCode usage 一致性."""
     html = gt4_helper.build_gt4_html("a", "b", "http://x/gt4", usage="Login")
@@ -173,6 +197,76 @@ async def test_listener_dispatches_complete_tuple():
         assert got[0]["captcha_id"] == GT4_CAPTCHA_ID
     finally:
         await listener.stop()
+
+
+@pytest.mark.asyncio
+async def test_tuple_response_has_no_manual_cors_header():
+    """回归(日志实录 aiohttp_cors AssertionError → ERR_EMPTY_RESPONSE →
+    页面 "Failed to fetch"): handle_tuple_request 生成的响应不得自带
+    Access-Control-Allow-Origin — HA 路径下 aiohttp_cors(cors_allowed)
+    统一注入, 重复设置触发 assertion 掐断响应; 独立监听由 _handle_tuple
+    包装补头."""
+    listener = gt4_helper.GT4TupleListener(port=0)
+
+    class _Req:
+        async def text(self):
+            return "{}"
+
+        query = {}
+
+    resp = await listener.handle_tuple_request(_Req())
+    assert "Access-Control-Allow-Origin" not in resp.headers
+    assert resp.headers.get("Content-Type", "").startswith("application/json")
+    assert json.loads(resp.text)["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_tuple_reject_carries_reason():
+    """拒绝回执必须带原因(stale token / replay / 缺字段) — 页面可显示,
+    用户不用再猜"为什么提交没反应"."""
+    listener = gt4_helper.GT4TupleListener(port=0)
+    listener.html_for("acc", "vt", "SMSLogin", "", token="tok-1")
+    listener._dispatched.add("tok-1")   # 模拟已消费
+
+    class _Req:
+        def __init__(self, body):
+            self._body = body
+
+        async def text(self):
+            return self._body
+
+        query = {}
+
+    # 已派发(重放)
+    import json as _json
+    body = _json.dumps({"lot_number": "ln", "captcha_output": "co",
+                        "pass_token": "pt", "gen_time": "1", "token": "tok-1"})
+    resp = await listener.handle_tuple_request(_Req(body))
+    j = json.loads(resp.text)
+    assert j["ok"] is False
+    assert "replay" in j["error"]
+
+    # 未知 token(stale)
+    body2 = body.replace("tok-1", "tok-unknown")
+    resp2 = await listener.handle_tuple_request(_Req(body2))
+    j2 = json.loads(resp2.text)
+    assert j2["ok"] is False
+    assert "stale" in j2["error"]
+
+
+@pytest.mark.asyncio
+async def test_standalone_wrapper_adds_cors_header():
+    """形态B(独立监听)的 _handle_tuple 包装必须补 CORS 头(无 aiohttp_cors)."""
+    listener = gt4_helper.GT4TupleListener(port=0)
+
+    class _Req:
+        async def text(self):
+            return "{}"
+
+        query = {}
+
+    resp = await listener._handle_tuple(_Req())
+    assert resp.headers.get("Access-Control-Allow-Origin") == "*"
 
 
 import asyncio  # noqa: E402  (asyncio tests above use it)

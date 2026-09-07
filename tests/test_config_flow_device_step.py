@@ -69,7 +69,9 @@ def _install_ha_stubs() -> None:
         def async_show_form(self, step_id=None, data_schema=None,
                             errors=None, description_placeholders=None):
             return {"type": "form", "step_id": step_id,
-                    "errors": dict(errors or {})}
+                    "errors": dict(errors or {}),
+                    "data_schema": data_schema,
+                    "description_placeholders": dict(description_placeholders or {})}
 
         def async_create_entry(self, title, data, options=None):
             return {"type": "create_entry", "title": title, "data": data,
@@ -272,6 +274,178 @@ def test_ensure_gt4_views_survives_register_failure():
     gt4_helper.ensure_gt4_views_registered(hass)
     # 注册失败 → 不占位(后续可重试), 也不抛异常
     assert "gt4_listener" not in hass.data.get(gt4_helper.DOMAIN, {})
+
+
+# ---------------------------------------------------------------------------
+# GT4 滑块页链接: 浏览器当前地址 + 原生 <a target="_blank"> 占位符注入
+# ---------------------------------------------------------------------------
+class _FakeRequest:
+    def __init__(self, scheme="http", host="192.168.0.98:8123"):
+        self.scheme = scheme
+        self.host = host
+
+
+class _FakeContextVar:
+    def __init__(self, value=None, raises=False):
+        self._value = value
+        self._raises = raises
+
+    def get(self):
+        if self._raises:
+            raise LookupError("no context")
+        return self._value
+
+
+def _install_current_request_stub(monkeypatch, var):
+    import sys
+    import types
+
+    mod = types.ModuleType("homeassistant.helpers.current_request")
+    mod.current_request = var
+    monkeypatch.setitem(sys.modules,
+                        "homeassistant.helpers.current_request", mod)
+
+
+def test_gt4_page_url_uses_browser_current_address(monkeypatch):
+    """滑块页 URL = 浏览器当前访问地址 + 路径(与配置页同源, 必然可达)."""
+    import lechange_door_lock.config_flow as cf
+
+    _install_current_request_stub(
+        monkeypatch, _FakeContextVar(_FakeRequest("http", "192.168.0.105"))
+    )
+    flow = LeChangeConfigFlow()
+    flow.hass = MagicMock()
+    url = flow._gt4_page_url("/api/lechange/gt4/slides?token=t")
+    assert url == "http://192.168.0.105/api/lechange/gt4/slides?token=t"
+
+
+def test_gt4_page_url_https_scheme_follows_browser(monkeypatch):
+    """HTTPS(反代场景)同样按浏览器实际 scheme/host 拼, 端口跟随 Host 头."""
+    import lechange_door_lock.config_flow as cf
+
+    _install_current_request_stub(
+        monkeypatch, _FakeContextVar(_FakeRequest("https", "ha.example.com"))
+    )
+    flow = LeChangeConfigFlow()
+    flow.hass = MagicMock()
+    url = flow._gt4_page_url("/api/lechange/gt4/slides?token=t")
+    assert url == "https://ha.example.com/api/lechange/gt4/slides?token=t"
+
+
+def test_gt4_page_url_falls_back_to_get_url(monkeypatch):
+    """无浏览器请求上下文(异常时序) → get_url 阶梯, base 拼接 path."""
+    import lechange_door_lock.config_flow as cf
+
+    _install_current_request_stub(monkeypatch, _FakeContextVar(None))
+    flow = LeChangeConfigFlow()
+    flow.hass = MagicMock()
+    url = flow._gt4_page_url("/api/lechange/gt4/slides?token=t")
+    assert url == "http://stub.local/api/lechange/gt4/slides?token=t"
+
+
+def test_gt4_page_url_relative_when_get_url_unavailable(monkeypatch):
+    """get_url 全部不可用 → 相对路径(同源仍可用), 不得抛异常."""
+    import lechange_door_lock.config_flow as cf
+
+    _install_current_request_stub(monkeypatch, _FakeContextVar(None))
+
+    def _raise(*args, **kwargs):
+        raise cf.NoURLAvailableError()
+
+    monkeypatch.setattr(cf, "get_url", _raise)
+    flow = LeChangeConfigFlow()
+    flow.hass = MagicMock()
+    path = "/api/lechange/gt4/slides?token=t"
+    assert flow._gt4_page_url(path) == path
+
+
+def test_gt4_page_url_tolerates_get_url_type_error(monkeypatch):
+    """回归(日志实录 TypeError): get_url() got an unexpected keyword
+    argument 'path' 击穿 GT4 流程 — 形参变动必须降级而非崩溃."""
+    import lechange_door_lock.config_flow as cf
+
+    _install_current_request_stub(monkeypatch, _FakeContextVar(None))
+
+    def _type_error(*args, **kwargs):
+        raise TypeError("get_url() got an unexpected keyword argument 'path'")
+
+    monkeypatch.setattr(cf, "get_url", _type_error)
+    flow = LeChangeConfigFlow()
+    flow.hass = MagicMock()
+    path = "/api/lechange/gt4/slides?token=t"
+    assert flow._gt4_page_url(path) == path
+
+
+def test_format_browser_link_is_raw_anchor_with_target_blank(monkeypatch):
+    """回归(实测: 同源 markdown 链接被 SPA 接管跳首页): 占位符注入原生
+    <a target="_blank"> — 浏览器级新标签, 与 origin 判断无关; 链接取
+    浏览器当前地址(与配置页同源必可达)."""
+    import lechange_door_lock.config_flow as cf
+
+    _install_current_request_stub(
+        monkeypatch, _FakeContextVar(_FakeRequest("http", "192.168.0.105"))
+    )
+    flow = LeChangeConfigFlow()
+    flow.hass = MagicMock()
+    link = flow._format_browser_link("/api/lechange/gt4/slides?token=t")
+    assert link == (
+        '<a href="http://192.168.0.105/api/lechange/gt4/slides?token=t" '
+        'target="_blank" rel="noopener">'
+        "http://192.168.0.105/api/lechange/gt4/slides?token=t</a>"
+    )
+
+
+# ---------------------------------------------------------------------------
+# GT4 提交分支: 未完成滑块点提交必须立即反馈, 不许空等转圈
+# ---------------------------------------------------------------------------
+class _FakeListener:
+    """最小 listener 桩: ensure_gt4_views_registered 幂等命中即不触注册."""
+
+    def __init__(self, received: bool = False):
+        self._received = received
+
+    def tuple_received(self, token: str) -> bool:
+        return self._received
+
+    def clear_callback(self, token: str) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_gt4_submit_without_slider_reshows_form_with_error():
+    """回归(实测: 提交转圈 5 分钟无反馈): 滑块未完成点提交 → 立即重显
+    gt4 表单并带 gt4_not_done 错误提示; 挑战保持, 滑块页链接继续有效."""
+    import lechange_door_lock.config_flow as cf
+
+    flow = LeChangeConfigFlow()
+    flow.hass = MagicMock()
+    flow.hass.data = {cf.DOMAIN: {"gt4_listener": _FakeListener(received=False)}}
+    flow._username = "13800000000"
+    flow._gt4_done = asyncio.Event()
+    flow._gt4_error = ""
+    result = await flow.async_step_gt4(user_input={})
+    assert result["type"] == "form"
+    assert result["step_id"] == "gt4"
+    assert result["errors"] == {"base": "gt4_not_done"}
+    # 滑块页链接保留(token 未失效, 用户可回滑块页完成验证后再次提交)
+    assert "/api/lechange/gt4/slides?token=" in result["description_placeholders"]["url"]
+
+
+@pytest.mark.asyncio
+async def test_gt4_submit_after_tuple_dispatch_shows_sms_form():
+    """滑块已完成(事件已设, 无错误) → 正常进入短信输码表单."""
+    import lechange_door_lock.config_flow as cf
+
+    flow = LeChangeConfigFlow()
+    flow.hass = MagicMock()
+    flow.hass.data = {cf.DOMAIN: {"gt4_listener": _FakeListener(received=True)}}
+    flow._username = "13800000000"
+    flow._gt4_done = asyncio.Event()
+    flow._gt4_done.set()          # 接力链已完成(CheckGeeTest4/重发短信成功)
+    result = await flow.async_step_gt4(user_input={})
+    assert result["type"] == "form"
+    assert result["step_id"] == "sms"
+    assert not result.get("errors")
 
 
 @pytest.mark.asyncio
@@ -563,13 +737,19 @@ async def test_device_step_security_code_optional():
 
 
 @pytest.mark.asyncio
-async def test_options_flow_password_keep_on_empty():
-    """密码字段: 留空 = 保持原值(绝不写空串).
+async def test_options_flow_password_empty_means_clear():
+    """回归(用户实测"无法留空/删除已保存内容"): options 文本字段留空 =
+    清空。
 
-    [回滚守卫] "留空=清空"语义曾让用户误清空设备密码 → 流帧解密
-    回退出厂安全码 → 截图损坏。设备密码是功能性凭据, 表单一律保值。
+    ★ 两条防线, 缺一即"永远清不掉":
+      ① schema 预填必须用 suggested_value 而非 default= —— 前端清空带
+         default= 的可选项后提交省略键 → voluptuous 重新套 default(旧值);
+      ② 保存分支不得回填旧值 —— 显式空串写入 options(media._cred 视为
+         用户清空, 流帧解密回退安全码)。
     """
     import types as _types
+
+    import voluptuous as _vol
 
     from lechange_door_lock.config_flow import LeChangeOptionsFlowHandler
 
@@ -578,23 +758,37 @@ async def test_options_flow_password_keep_on_empty():
         data={CONF_SECURITY_CODE: "OLDCODE", CONF_DEVICE_PASSWORD: "OLDCODE"},
     )
 
-    # ① 修改安全码 + 设备密码留空 → 设备密码保持原值
+    # ① schema: channel_hosts 必须用 suggested_value 预填(不得 default=)
     of = LeChangeOptionsFlowHandler(entry)
-    r1 = await of.async_step_init({CONF_SECURITY_CODE: "NEWCODE",
-                                   CONF_DEVICE_PASSWORD: ""})
-    assert r1["type"] == "create_entry"
-    assert r1["data"][CONF_SECURITY_CODE] == "NEWCODE"
-    assert r1["data"][CONF_DEVICE_PASSWORD] == "OLDCODE"   # ★ 保持, 不清空
+    shown = await of.async_step_init(None)
+    schema = shown["data_schema"]
+    ch_marker = next(k for k in schema.schema
+                     if getattr(k, "schema", None) == "channel_hosts")
+    desc = getattr(ch_marker, "description", None)
+    assert isinstance(desc, dict) and "suggested_value" in desc
 
-    # ② 两个都留空(键省略场景) → 双双保持
+    # ② 设备密码留空 → 显式空串(用户清空语义), 不再回填旧值
     of2 = LeChangeOptionsFlowHandler(entry)
-    r2 = await of2.async_step_init({})
-    assert r2["data"][CONF_SECURITY_CODE] == "OLDCODE"
-    assert r2["data"][CONF_DEVICE_PASSWORD] == "OLDCODE"
+    r1 = await of2.async_step_init({CONF_DEVICE_PASSWORD: ""})
+    assert r1["type"] == "create_entry"
+    assert r1["data"][CONF_DEVICE_PASSWORD] == ""          # ★ 清空(显式空串)
+    assert r1["data"][CONF_SECURITY_CODE] == "OLDCODE"     # 安全码不在表单, 保值
+
+    # ③ 键省略(前端整体省略) → 同样按清空处理
+    of3 = LeChangeOptionsFlowHandler(entry)
+    r2 = await of3.async_step_init({})
+    assert r2["data"][CONF_DEVICE_PASSWORD] == ""
+
+    # ④ 填入新值 → 正常保存
+    of4 = LeChangeOptionsFlowHandler(entry)
+    r3 = await of4.async_step_init({CONF_DEVICE_PASSWORD: "NEWPASS"})
+    assert r3["data"][CONF_DEVICE_PASSWORD] == "NEWPASS"
 
 
 def test_media_cred_explicit_empty_wins_over_data():
-    """media._cred: options 显式空串 = 用户清空, 不被 data 旧值顶回."""
+    """media._cred: options 显式空串 = 用户清空, 不被 data 旧值顶回.
+    (options 表单"留空=清空"语义的运行时配套, 见
+    test_options_flow_password_empty_means_clear)"""
     import types as _types
     from unittest.mock import MagicMock
 

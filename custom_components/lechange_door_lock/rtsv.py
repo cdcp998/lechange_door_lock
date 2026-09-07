@@ -358,12 +358,20 @@ class RtsvStreamSession:
         frame_key: bytes | None,
         max_bytes: int = 4 * 1024 * 1024,
         wait_online: float = 0.0,
+        early_stop=None,
+        max_seconds: float | None = None,
     ) -> tuple[bytes, str]:
         """连接中继采集 ~seconds 秒, 返回 (H.264/H.265 Annex-B, codec)。
 
         codec='h264'|'h265'(HEVC 优先, SDP+NALU 双层探测)。
         wait_online>0 时先等设备上线(取流请求自带唤醒, ~5s; 上线窗口 30-60s,
         中继等设备仅 ~10s, 故先 sleep 再 PLAY)。
+
+        early_stop(framer) -> bool: 可选条件收流回调 — 采集满 seconds 后,
+        若条件成立则提前结束(否则最多延至 max_seconds); None=采满即收。
+        门外截图用法: seconds=1(至少 1 秒), early_stop=已解出关键帧后帧
+        → 拿到可解码画面即刻返回, 不再固定等满长窗口。
+        max_seconds: 条件不成立时的硬顶时长(默认=seconds)。
         """
         if wait_online > 0:
             await asyncio.sleep(wait_online)
@@ -404,12 +412,23 @@ class RtsvStreamSession:
             out = bytearray()
             for fr in framer.feed(rest):
                 out.extend(fr)
-            deadline = time.monotonic() + seconds
-            last_keep = time.monotonic()
+            now = time.monotonic()
+            deadline = now + seconds
+            hard_deadline = now + (max_seconds if max_seconds else seconds)
+            last_keep = now
             cseq = 1
             target = "/" + url.split("/", 1)[1]
-            while time.monotonic() < deadline and len(out) < max_bytes:
-                timeout = max(0.05, min(1.0, deadline - time.monotonic()))
+            while len(out) < max_bytes:
+                now = time.monotonic()
+                if now >= hard_deadline:
+                    break
+                if now >= deadline and (
+                    early_stop is None or early_stop(framer)
+                ):
+                    break
+                # read 超时钳到最近的截止(软/硬): 软目标过期后仍需等待
+                # early_stop 条件时, 以 50ms 粒度轮询, 不再整秒粒度卡顿
+                timeout = max(0.05, min(1.0, hard_deadline - now, deadline - now))
                 try:
                     chunk = await asyncio.wait_for(reader.read(65536), timeout=timeout)
                 except (asyncio.TimeoutError, TimeoutError):
@@ -487,23 +506,59 @@ def _combine_jpegs(frames: list[bytes], layout: str) -> bytes | None:
     return _combine_pil(frames, layout)
 
 
+def _jpeg_size(jpeg: bytes) -> tuple[int, int] | None:
+    """解析 JPEG SOF 段取 (宽, 高); 解析失败返回 None(调用方走 PIL 兜底)。"""
+    try:
+        i = 2
+        n = len(jpeg)
+        while i + 9 < n:
+            if jpeg[i] != 0xFF:
+                i += 1
+                continue
+            marker = jpeg[i + 1]
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                          0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                height = int.from_bytes(jpeg[i + 5:i + 7], "big")
+                width = int.from_bytes(jpeg[i + 7:i + 9], "big")
+                return (width, height) if width and height else None
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                i += 2
+                continue
+            seg_len = int.from_bytes(jpeg[i + 2:i + 4], "big")
+            if seg_len < 2:
+                return None
+            i += 2 + seg_len
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def _combine_ffmpeg(frames: list[bytes], layout: str) -> bytes | None:
-    """ffmpeg 拼接: hstack(等高)/vstack(等宽)。"""
+    """ffmpeg 拼接: vstack(等宽)/hstack(等高)。
+
+    ★ 最小边在 Python 侧解析各 JPEG 实际尺寸后以数值写死 — 此前用
+      filter 表达式 min(iw,iw)(按各自输入求值, 恒等于自身宽度, 永不
+      缩放)且缩放链与堆叠链之间缺 ';', 双重失效 → ffmpeg 拼接从未
+      成功过, HA 容器无 PIL 时组合图只剩主摄/失败(上下组合重灾区)。
+    """
     ffmpeg = _find_ffmpeg()
     if not ffmpeg:
         return None
     n = len(frames)
+    dims = [_jpeg_size(fr) for fr in frames]
+    if any(d is None for d in dims):
+        return None
     if layout == "vstack":
-        # 等宽缩放: 'min(iw,iw,...)'
-        min_side = "min(" + "\\,".join("iw" for _ in range(n)) + ")"
-        scale_fmt = "[%d:v]scale=%s:-2[s%d]"
+        target = min(w for w, _h in dims)
+        scale_fmt = "[%d:v]scale=%d:-2[s%d]"
         stack = "vstack=inputs=%d" % n
     else:
-        min_side = "min(" + "\\,".join("ih" for _ in range(n)) + ")"
-        scale_fmt = "[%d:v]scale=-2:%s[s%d]"
+        target = min(h for _w, h in dims)
+        scale_fmt = "[%d:v]scale=-2:%d[s%d]"
         stack = "hstack=inputs=%d" % n
     filter_complex = (
-        ";".join(scale_fmt % (i, min_side, i) for i in range(n))
+        ";".join(scale_fmt % (i, target, i) for i in range(n))
+        + ";"
         + "".join("[s%d]" % i for i in range(n))
         + stack
     )
@@ -755,6 +810,252 @@ async def async_video_snapshot(
         return out
 
     return await asyncio.get_running_loop().run_in_executor(None, _run)
+
+
+async def live_video_last_frame(
+    video: bytes, width: int = 640, codec: str = "h264"
+) -> bytes | None:
+    """H.264/H.265 Annex-B → JPEG(**末帧**; 实时取流抽帧专用)。
+
+    实时取流按「实时预览录制时长」采满 N 秒, 末帧最接近"现在" —
+    摄像头实体实时画面用(区别于截图链路抽首帧)。实现: image2 muxer
+    `-update 1` 反复覆盖同一文件, 采流结束文件即末帧; 失败回退首帧。
+    """
+    import subprocess
+
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg:
+        return None
+    fmt = "hevc" if codec == "h265" else "h264"
+
+    def _run() -> bytes | None:
+        fd, out_path = tempfile.mkstemp(suffix=".jpg")
+        os.close(fd)
+        try:
+            proc = subprocess.run(  # noqa: S603
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", fmt, "-i", "pipe:0",
+                    "-vf", "scale='min(%d,iw)':-2" % width,
+                    "-q:v", "4",
+                    "-update", "1", "-f", "image2", "-c:v", "mjpeg", out_path,
+                ],
+                input=video, capture_output=True, timeout=60,
+            )
+            if proc.returncode != 0:
+                _LOGGER.debug("live last frame ffmpeg failed: %s", proc.stderr[-200:])
+                return None
+            with open(out_path, "rb") as f:
+                return f.read() or None
+        except (OSError, subprocess.SubprocessError) as err:
+            _LOGGER.debug("live last frame error: %s", err)
+            return None
+        finally:
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+
+    out = await asyncio.get_running_loop().run_in_executor(None, _run)
+    if out:
+        return out
+    return await async_video_snapshot(video, width=width, codec=codec)
+
+
+def _live_osd_vf(texts: list[str] | None, width: int = 640) -> str:
+    """实时流桥 vf 串: 等宽缩放 + 可选 OSD(左上**实时墙钟时间戳** + 右下通道名)。
+
+    时间戳用 drawtext localtime 展开 — 每帧取当前系统时间, 持续走动
+    (直播语义, 区别于预览录制的逐秒 enable 区间)。strftime 格式内不能用
+    字面 ':'(滤镜选项分隔符), 时分秒用 '.' 分隔。
+    texts 为空/None → 仅缩放(干净画面)。
+    """
+    vf_parts: list[str] = ["scale='min(%d,iw)':-2" % width]
+    if texts:
+        size = max(14, width // 24)
+        fontfile = _find_cjk_font()
+        font_opt = (
+            ":fontfile='" + fontfile.replace("\\", "/").replace(":", "\\:") + "'"
+            if fontfile
+            else ""
+        )
+        ts_text = "%{localtime\\:%Y-%m-%d %H.%M.%S}"
+        vf_parts.append(
+            "drawtext=text='" + ts_text + "':x=8:y=8:fontsize=%d:"
+            "fontcolor=white:borderw=2:bordercolor=black%s" % (size, font_opt)
+        )
+        for t in texts:
+            t_esc = (
+                str(t).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+            )
+            vf_parts.append(
+                "drawtext=text='" + t_esc + "':x=w-text_w-12:y=h-text_h-10:"
+                "fontsize=%d:fontcolor=white:borderw=2:bordercolor=black%s"
+                % (size, font_opt)
+            )
+    return ",".join(vf_parts)
+
+
+async def stream_relay_mjpeg(
+    async_get_url,           # async () -> str (GetRealTransferStreamUrl 包装)
+    device_id: str,
+    password: str,
+    frame_key: bytes | None,
+    on_frame,                # async (jpeg: bytes) -> None
+    stop_event: asyncio.Event,
+    width: int = 640,
+    texts: list[str] | None = None,
+) -> None:
+    """持续 RTSV1 取流 → 单 ffmpeg 进程实时转 MJPEG → 逐帧回调 on_frame。
+
+    摄像头实体"播放实时视频"的桥(App 实时预览同款**单会话长连接**):
+      - PLAY 后持续 read(不同于 async_collect 的限时窗口), OPTIONS keepalive;
+      - 单个 ffmpeg 子进程 h264/h265 → mjpeg 转码(解码一帧编码一帧,
+        无逐帧起进程的开销);
+      - texts 非空时烧录 OSD(左上实时墙钟时间戳 + 右下通道名, 与截图/
+        预览同款白字黑描边);
+      - 每解出一个完整 JPEG 即 await on_frame(jpeg);
+      - stop_event 置位 / 流断开 / ffmpeg 退出 → 结束返回。
+    """
+    import subprocess
+
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg:
+        _LOGGER.warning("ffmpeg not found; live stream bridge unavailable")
+        return
+    vf = _live_osd_vf(texts, width)
+    url = await async_get_url()
+    hp, req = build_play_request(url, device_id, password)
+    _LOGGER.debug("RTSV1 live dial %s (target=%s...)", hp, url[:60])
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection(hp[0], hp[1], ssl=_insecure_ssl_context()),
+        timeout=STREAM_CONNECT_TIMEOUT,
+    )
+    proc = None
+    try:
+        writer.write(req)
+        await asyncio.wait_for(writer.drain(), timeout=STREAM_CONNECT_TIMEOUT)
+
+        # ---- 响应头(同 async_collect) ----
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = await asyncio.wait_for(
+                reader.read(65536), timeout=STREAM_CONNECT_TIMEOUT
+            )
+            if not chunk:
+                raise StreamError("closed before response headers")
+            buf += chunk
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        if b" 200 " not in head:
+            status = head.split(b"\r\n", 1)[0].decode(errors="replace")
+            raise StreamError("PLAY failed: %s" % status)
+        sdp_codec = ""
+        try:
+            sdp_codec = parse_sdp_codec(head.decode(errors="replace"))
+        except Exception:  # noqa: BLE001
+            pass
+        fmt = "hevc" if sdp_codec == "h265" else "h264"
+
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg, "-hide_banner", "-loglevel", "error",
+            "-f", fmt, "-i", "pipe:0",
+            "-vf", vf,
+            "-q:v", "5", "-f", "mjpeg", "pipe:1",
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        framer = DhavFramer(frame_key)
+        target = "/" + url.split("/", 1)[1]
+
+        async def _feed() -> None:
+            """中继 → ffmpeg stdin(转 Annex-B 喂入), 带 OPTIONS keepalive。"""
+            cseq, last_keep = 1, time.monotonic()
+            pending = bytearray()
+            for fr in framer.feed(rest):
+                pending.extend(fr)
+            if pending:
+                proc.stdin.write(bytes(pending))
+                await proc.stdin.drain()
+            while not stop_event.is_set():
+                try:
+                    chunk = await asyncio.wait_for(reader.read(65536), timeout=1.0)
+                except (asyncio.TimeoutError, TimeoutError):
+                    chunk = b""
+                now = time.monotonic()
+                if chunk:
+                    pending = bytearray()
+                    for fr in framer.feed(chunk):
+                        pending.extend(fr)
+                    if pending:
+                        proc.stdin.write(bytes(pending))
+                        await proc.stdin.drain()
+                if now - last_keep >= STREAM_KEEPALIVE_INTERVAL:
+                    keep = (
+                        "OPTIONS %s HTTP/1.1\r\nCseq: %d\r\n"
+                        "User-Agent: Http Stream Client/1.0\r\n\r\n"
+                        % (target, cseq)
+                    ).encode()
+                    writer.write(keep)
+                    await asyncio.wait_for(writer.drain(), timeout=5)
+                    cseq += 1
+                    last_keep = now
+
+        async def _read_frames() -> None:
+            """ffmpeg stdout MJPEG 流 → 逐完整 JPEG 帧回调。"""
+            mjpeg_buf = b""
+            while not stop_event.is_set():
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
+                    return
+                mjpeg_buf += chunk
+                frames, mjpeg_buf = iter_mjpeg_frames(mjpeg_buf)
+                for fr in frames:
+                    await on_frame(fr)
+
+        feed_task = asyncio.create_task(_feed())
+        read_task = asyncio.create_task(_read_frames())
+        done, pending_t = await asyncio.wait(
+            {feed_task, read_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        for t in done:
+            exc = t.exception()
+            if exc and not isinstance(exc, asyncio.CancelledError):
+                _LOGGER.debug("RTSV1 live bridge task error: %s", exc)
+        stop_event.set()
+        for t in pending_t:
+            t.cancel()
+        await asyncio.gather(feed_task, read_task, return_exceptions=True)
+    finally:
+        if proc is not None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+        writer.close()
+        try:
+            await asyncio.wait_for(writer.wait_closed(), timeout=5.0)
+        except (OSError, asyncio.TimeoutError):  # noqa: BLE001
+            pass
+
+
+def iter_mjpeg_frames(buf: bytes) -> tuple[list[bytes], bytes]:
+    """从连续 MJPEG 字节流切出完整 JPEG 帧, 返回 (frames, 剩余未完整部分)。
+
+    帧以 FF D8 FF 起(SOI+标记), FF D9(EOI) 结束; JPEG 熵编码数据中
+    0xFF 后必有 0x00 填充, 故 FF D9 只会是真实 EOI, 可安全切分。
+    """
+    frames: list[bytes] = []
+    pos = 0
+    while True:
+        start = buf.find(b"\xff\xd8\xff", pos)
+        if start == -1:
+            return frames, buf[pos:] if pos else b""
+        end = buf.find(b"\xff\xd9", start + 3)
+        if end == -1:
+            return frames, buf[start:]  # 半帧留给下次
+        frames.append(buf[start:end + 2])
+        pos = end + 2
 
 
 def _find_cjk_font() -> str | None:

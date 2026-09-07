@@ -12,7 +12,6 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .camera import LeChangeCameraEntity
 from .const import CONF_DEVICE_ID, DOMAIN, EVENT_PREFIX
 from .entity import LeChangeEntity
 
@@ -63,46 +62,72 @@ class LeChangeOpenDoorButton(_BaseLeChangeButton):
 
 
 class LeChangeSnapshotDoorButton(_BaseLeChangeButton):
-    """获取门外截图:拉取摄像头(门铃常在线)即唤醒锁体,快照保存到 HA www/ 目录."""
+    """获取门外截图:唤醒/采流 → 存 www/ → **截图直接反馈到按钮上**。
+
+    ★ 反馈方式(HA 能显示图片的标准方法):
+      - 按钮实体 `entity_picture` 指向最新截图(/local/... 相对地址) —
+        more-info 弹窗、Tile 卡片、Glance 卡片(show_entity_picture)直接
+        显示该图片;
+      - extra_state_attributes 提供最近截图 URL(单张/多张)供自动化引用;
+      - 事件(lechange_door_lock_event type=snapshot)带完整 urls 列表。
+    """
 
     _attr_icon = "mdi:camera"
 
     def __init__(self, coordinator, device_id: str) -> None:
         super().__init__(coordinator, device_id, "snapshot_door")
         self._attr_translation_placeholders = {"channel_id": "0"}
+        # 重启后恢复最近截图(entity_picture 从持久化 options 回填)
+        self._attr_entity_picture: str | None = (
+            str((coordinator.entry.options or {}).get("last_snapshot_url", "")) or None
+        )
+        self._snapshot_urls: list[str] = []
 
     @property
     def extra_state_attributes(self) -> dict:
         return {
             "last_snapshot_url": str(
                 self.coordinator.entry.options.get("last_snapshot_url", "")
-            )
+            ),
+            "last_snapshot_urls": list(self._snapshot_urls),
         }
 
     async def async_press(self) -> None:
         coordinator = self.coordinator
-        # 局域网 CGI(如配置) → 云端 RTSV1 兜底(节流; force=按钮语义即时抓拍)
-        image = await LeChangeCameraEntity.capture_image_via_options(coordinator, "0")
-        if not image:
-            image = await coordinator.media.async_cloud_snapshot()
-        if not image:
+        # 按布局语义采集(force=按钮语义即时抓拍):
+        #   组合布局(左右/上下) → 一张拼接图; 单摄单图 → 每选中通道一张
+        captures = await coordinator.media.async_doorfront_captures(force=True)
+        if not captures:
             raise HomeAssistantError(
                 "获取门外截图失败:云端采流与局域网抓拍均不可用 — "
                 "请确认设备在线(休眠设备会被自动唤醒, 可稍后重试);"
-                "或在集成选项中配置局域网 rtsp_host 及 RTSP 凭据"
+                "或在集成选项的「本地通道直连地址」中配置设备局域网 IP"
             )
 
-        def _write() -> str:
+        def _write(ch: str, image: bytes) -> str:
             # ★ 按条目设备分子目录(与 services._save_www 同规则):
             #   多设备(多条目)时文件互不覆盖, 一目了然归属哪台锁
+            # ★ 单摄单图多通道 → 文件名带 _ch{ch} 区分(每通道一张)
             www = Path(coordinator.hass.config.path("www", "lechange_door_lock", self._device_id))
             www.mkdir(parents=True, exist_ok=True)
-            filename = f"lechange_{self._device_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
+            suffix = f"_ch{ch}" if ch and len(captures) > 1 else ""
+            filename = (
+                f"lechange_{self._device_id}{suffix}_"
+                f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
+            )
             (www / filename).write_bytes(image)
             return f"/local/lechange_door_lock/{self._device_id}/{filename}"
 
-        url = await coordinator.hass.async_add_executor_job(_write)
-        # 记录最近一次快照地址
+        urls = [
+            await coordinator.hass.async_add_executor_job(_write, ch, image)
+            for ch, image in captures
+        ]
+        url = urls[-1]
+        # ★ 截图直接反馈到按钮: entity_picture = 最新截图(more-info/卡片
+        #   直接显示);多张时属性带完整 urls。
+        self._attr_entity_picture = url
+        self._snapshot_urls = urls
+        # 记录最近一次快照地址(多张时为最后一张)
         if isinstance(coordinator.entry.options, dict):
             coordinator.hass.config_entries.async_update_entry(
                 coordinator.entry, options={**coordinator.entry.options, "last_snapshot_url": url}
@@ -110,10 +135,11 @@ class LeChangeSnapshotDoorButton(_BaseLeChangeButton):
         coordinator.hass.bus.async_fire(
             EVENT_PREFIX,
             {"type": "snapshot", "device_id": self._device_id, "url": url,
-             "bytes": len(image)},
+             "urls": urls, "bytes": sum(len(img) for _ch, img in captures),
+             "count": len(urls)},
         )
         self.async_write_ha_state()
-        _LOGGER.info("Door snapshot saved: %s (%d bytes)", url, len(image))
+        _LOGGER.info("Door snapshot saved: %s (%d file(s))", urls, len(urls))
 
 
 class LeChangeGenerateSnapkeyButton(_BaseLeChangeButton):
@@ -177,12 +203,16 @@ class LeChangeRefreshSnapkeyListButton(_BaseLeChangeButton):
 
 
 class LeChangeWakeUpButton(_BaseLeChangeButton):
-    """唤醒设备(电池锁休眠后手动唤醒).
+    """唤醒设备(电池锁休眠后手动唤醒) → **触发摄像头实时捕获**。
 
     用途: 开门设置等改值写在设备休眠时会被拒(19999, 见
     开门设置API提取与测试.md §3.3)—— 先点此按钮唤醒(~5s 上线,
     GetRealTransferStreamUrl 请求自带唤醒语义), 再操作开关/选择。
     属性写入路径也内置了"失败→唤醒→重试一次", 此按钮是手动兜底。
+
+    ★ 唤醒成功后立即触发**所有摄像头通道实时捕获**(用户要求):
+      按通道逐一实时取流抽帧(force 绕过节流), 帧回填各 camera 实体
+      缓存 → 打开 channel_X_camera 即有画面/实体轮询直接取到。
     """
 
     _attr_icon = "mdi:power-sleep"
@@ -193,11 +223,32 @@ class LeChangeWakeUpButton(_BaseLeChangeButton):
     async def async_press(self) -> None:
         coordinator = self.coordinator
         awake = await coordinator.ensure_awake(max_wait=15.0)
+        captured: list[str] = []
+        if awake:
+            # ★ 触发实时捕获: 每通道拉一帧回填实体缓存(force 绕过节流)
+            for ch in coordinator.media.available_channels():
+                try:
+                    frame = await coordinator.media.async_live_channel_image(
+                        ch, force=True
+                    )
+                except Exception as err:  # noqa: BLE001 — 单通道失败不拖垮其余
+                    _LOGGER.debug("通道%s 实时捕获失败: %s", ch, err)
+                    frame = None
+                if frame:
+                    captured.append(ch)
+                    # 通知对应 camera 实体立即刷新状态(卡片即时显示新帧)
+                    coordinator.hass.bus.async_fire(
+                        EVENT_PREFIX,
+                        {"type": "camera_frame_ready", "device_id": self._device_id,
+                         "channel_id": ch, "bytes": len(frame)},
+                    )
         coordinator.hass.bus.async_fire(
             EVENT_PREFIX,
-            {"type": "wake_up", "device_id": self._device_id, "awake": awake},
+            {"type": "wake_up", "device_id": self._device_id, "awake": awake,
+             "captured_channels": captured},
         )
         _LOGGER.info(
-            "Wake-up button pressed for %s: device %s",
+            "Wake-up button pressed for %s: device %s, live capture: %s",
             self._device_id, "online" if awake else "still sleeping",
+            captured or "none",
         )

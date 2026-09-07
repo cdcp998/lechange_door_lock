@@ -1,12 +1,11 @@
-"""Camera platform (视频): 门外截图 + 云端预览。
+"""Camera platform (视频): 实时取流抽帧 + 云端预览。
 
-链路优先级:
+链路优先级(camera 实体, 用户要求"打开摄像头即自动唤醒拉流"):
   1. rtsp_url / rtsp_host(局域网 Dahua CGI) — 用户显式覆盖时走传统路径
-  2. 云端 RTSV1 门外截图(media.py 节流): 电池设备默认路径,
-     取流请求自带唤醒 → 强制节流(默认 60s, options 可调), 区间内返回缓存帧
-
-云端链路无法输出 RTSP URL(HA stream 组件需要), 故仅在配置了
-rtsp 覆盖时声明 CameraEntityFeature.STREAM; 纯云端时前端按快照轮询。
+  2. 云端 RTSV1 实时取流抽帧(media.async_live_channel_image): 唤醒设备 →
+     按「实时预览录制时长(秒)」采流 → 抽末帧; 独立 20s 节流;
+     摄像头自动取图默认开, 关闭后零自动唤醒(仅显示缓存帧)
+「获取门外截图」按钮/服务走另一条截图链路(节流缓存+OSD), 与此分离。
 """
 
 from __future__ import annotations
@@ -163,21 +162,30 @@ class LeChangeCameraEntity(LeChangeEntity, Camera):
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        """门外截图(自动路径): 总开关 → 局域网 CGI → 云端 RTSV1 抽帧。
+        """实时取流播放(用户要求): 打开摄像头即自动唤醒拉流。
 
-        ★ 全局自动取图开关(camera_auto_image): 关闭后摄像头实体的
-          自动取图链路全部停止 —— 云端取流会唤醒电池锁, 局域网 CGI
-          抓拍同样让设备网络保持活跃(耗电)。手动按钮/服务不受影响。
+        ★ 本实体 = **实时画面**: 先唤醒(取流请求自带唤醒语义), 按
+          「实时预览录制时长(秒)」出首帧后持续采流刷新(实时流桥),
+          画面叠加 OSD(左上实时走动时间戳 + 右下通道名, 开关沿用
+          「实时预览 OSD」)— 区别于「获取门外截图」按钮/服务(截图
+          链路: 按通道选择+布局+存档)。
+        ★ 实体各回各图: 每实体只采**自己通道**的流。
+        ★ 自动取图开关(camera_auto_image, 默认开): 开=打开摄像头/实体
+          轮询即自动唤醒拉流; 关=零自动唤醒(仅显示最后缓存帧),
+          「唤醒设备」按钮与截图服务不受影响。
         """
+        media = self.coordinator.media
         if not self._auto_image_enabled:
-            # 返回缓存帧(若有), 绝不触碰设备
-            cached = getattr(self.coordinator.media, "_last_snapshot", (0.0, b""))[1]
-            return cached if cached else None
+            # 返回本通道缓存帧(若有), 绝不触碰设备
+            cached = getattr(media, "_last_channel_frames", {}).get(self._channel_id)
+            if cached and cached[1]:
+                return cached[1]
+            return None
         lan = await self.capture_image_via_options(self.coordinator, self._channel_id)
         if lan:
             return lan
-        # 云端链路(电池设备默认): 内部节流, 区间内返回缓存帧
-        return await self.coordinator.media.async_cloud_snapshot()
+        # 云端链路(电池设备默认): 实时取流抽帧(内部 20s 节流), 不参与组合拼接
+        return await media.async_live_channel_image(self._channel_id)
 
     @staticmethod
     async def capture_image_via_options(coordinator, channel_id: str) -> bytes | None:

@@ -1,7 +1,7 @@
 {
   "domain": "lechange_door_lock",
   "name": "LeChange Door Lock",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "icons": {
     "128": "icon.png"
   },

@@ -39,14 +39,17 @@ _LOGGER = logging.getLogger(__name__)
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ):
-    """Set up work-mode select + doorfront snapshot channel/layout selects."""
+    """Set up work-mode select + doorfront snapshot channel/layout selects.
+
+    ★ 能力门控(用户要求): 单摄设备(仅 1 通道)不提供「双摄(0+1)」选项
+      与「合成布局」功能 —— 两个截图 select 均不创建。
+    """
     coordinator = hass.data[DOMAIN][entry.entry_id]
     device_id = entry.data[CONF_DEVICE_ID]
-    entities = [
-        LeChangeWorkModeSelect(coordinator, device_id),
-        LeChangeSnapshotChannelSelect(coordinator, device_id),
-        LeChangeSnapshotLayoutSelect(coordinator, device_id),
-    ]
+    entities = [LeChangeWorkModeSelect(coordinator, device_id)]
+    if len(coordinator.media.available_channels()) > 1:
+        entities.append(LeChangeSnapshotChannelSelect(coordinator, device_id))
+        entities.append(LeChangeSnapshotLayoutSelect(coordinator, device_id))
     # ★ 能力门控: 仅型号声明 ∩ 实测返回 ∩ 可写 的开门设置枚举才建实体
     writable = await filter_writable(coordinator, DOOR_SETTING_SELECTS)
     for prop in writable:

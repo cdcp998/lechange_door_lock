@@ -25,7 +25,7 @@
       },
       "gt4": {
         "title": "Human verification (GT4 slider)",
-        "description": "Open the slider page via this link: {url_link}\n\nComplete the slider, then come back here and click Submit. The SMS code will be sent automatically.\n\n(If the link doesn't work, append the relative path to your Home Assistant host: {url})",
+        "description": "**{url_link}** (opens in a new tab). The link = the address your browser uses for Home Assistant + the slider page path — same origin as this page, usually no change needed.\n\nComplete the slider on the slider page, then come back and click Submit. If it says the slider is not done, redo the slider and submit again.\n\nFallback: append the relative path to your Home Assistant host: {url}",
         "data": {}
       },
       "credit": {
@@ -44,11 +44,11 @@
       },
       "device": {
         "title": "Select Device",
-        "description": "Select the lock device to add.\n\n**Security code** (optional): the 8-character uppercase code printed next to the QR/barcode on the device label (battery compartment), also shown in App > Device settings > About, or on the box. Only needed for alarm snapshot decryption — **can be left empty and added later**.\n\n**Device password** (optional): the current password after changing it in the LeChange app; if never changed it equals the security code — **leave empty**.\n\nBoth credentials are stored locally and can be added or changed anytime via Settings > Devices & Services > LeChange Door Lock > Configure.",
+        "description": "Select the lock device to add.\n\n**Security code**: the 8-character uppercase code printed next to the QR/barcode on the device label (battery compartment), also shown in App > Device settings > About, or on the box. Only needed for alarm snapshot decryption.\n\nDevice password: if the device password was changed in the LeChange app; if never changed it equals the security code.\n\nBoth credentials are stored locally and can be added or changed anytime via Settings > Devices & Services > LeChange Door Lock > Configure.",
         "data": {
           "device_id": "Device",
           "security_code": "Security code (8 chars, device label; optional)",
-          "device_password": "Device password (only if changed; empty = same as security code)"
+          "device_password": "Device password (only if changed; enter the security code if never changed)"
         }
       }
     },
@@ -68,6 +68,7 @@
       "gt4_unavailable": "GT4 slider service is not available. Restart Home Assistant and retry.",
       "gt4_timeout": "GT4 slider timed out (no valid tuple received within 5 minutes).",
       "gt4_failed": "GT4 verification failed. Check the log for details and retry.",
+      "gt4_not_done": "No completed slider verification detected — finish the human verification on the slider page (link above) first, then click Submit.",
       "credit_unavailable": "Terminal authorization is unavailable: failed to load client credentials (OEM AK/SK). Update the integration or check env LECHANGE_OEM_AK/LECHANGE_OEM_SK.",
       "credit_send_failed": "Failed to send the authorization SMS code. Retry later.",
       "reauth_successful": "Re-authentication successful. The integration has recovered.",
@@ -83,37 +84,27 @@
           "security_code": "Security code",
           "device_password": "Device password",
           "snapshot_min_interval": "Min snapshot interval (seconds)",
+          "alarm_count_max": "Max alarm entries",
           "snapshot_stream_id": "Cloud stream type",
           "snapshot_osd": "Snapshot watermark",
           "snapshot_osd_alpha": "Watermark background opacity",
           "camera_auto_image": "Camera auto image",
           "channel_hosts": "Local channel direct addresses",
           "stream_preview_osd": "Live preview watermark",
-          "stream_preview_seconds": "Live preview duration (seconds)",
-          "rtsp_url": "Full RTSP URL (optional override)",
-          "rtsp_host": "LAN IP (optional)",
-          "rtsp_port": "RTSP port",
-          "rtsp_username": "RTSP username",
-          "rtsp_password": "RTSP password",
-          "rtsp_subtype": "RTSP stream type"
+          "stream_preview_seconds": "Live preview duration (seconds)"
         },
         "data_description": {
           "security_code": "Security code",
           "device_password": "The original device password is the machine's security code. If you never changed it, just enter the security code here. After changing it in the LeChange app, enter the current value. Used for live stream frame decryption (snapshots/preview); leave empty to keep current.",
           "snapshot_min_interval": "Minimum interval between cloud door-front snapshots (15-3600s, default 60). Stream requests wake the battery lock; lower = more drain. Only throttles camera polling; manual service calls bypass it.",
+          "alarm_count_max": "Maximum number of alarms shown (1-20, default 20). Affects the Alarm info entity and the more-info alarm list; smaller reduces attribute size.",
           "snapshot_stream_id": "Main stream (recommended; verified to carry data on the relay); sub stream saves bandwidth but the relay carries no data and auto-falls back to main.",
           "snapshot_osd": "Burn timestamp (top-left) and channel name (bottom-right) onto snapshots. Off = clean original frame.",
           "snapshot_osd_alpha": "Watermark background darkness 0-255 (default 160 = ~63% translucent). 0 = fully transparent, 255 = solid black.",
-          "camera_auto_image": "Master switch, default OFF: when off, camera entities stop fetching images automatically — cloud streams wake the battery lock and LAN snapshots keep the device active; both drain the battery. Off = zero automatic wake from camera cards (last cached frame is shown); the snapshot button and services still work manually. On = dashboard camera cards auto-refresh at the throttle interval (costs battery).",
+          "camera_auto_image": "Master switch, default ON: opening a camera auto-wakes the device and pulls the live stream for a fresh frame (collected per the live preview duration setting, no OSD); the Wake-up button also triggers live capture on all channels. Off = zero automatic wake (last cached frame only, saves battery); the snapshot button and services are unaffected.",
           "channel_hosts": "Local direct addresses, one per line \"channel=IP[:port]\". Examples — single camera / main only: 0=192.168.1.10:80 ; both cameras: 0=192.168.1.10:80 and 1=192.168.1.10:80 (port = device HTTP port, Dahua default 80, optional). When the device is on your LAN, snapshots/preview connect directly (no cloud, faster); leave empty = cloud only, auto-falls back to cloud when offline.",
-          "stream_preview_osd": "Burn timestamp and channel name onto live preview/recordings (default on).",
-          "stream_preview_seconds": "Single live-preview capture length 3-60s (default 10). The device stays awake during capture.",
-          "rtsp_url": "Full RTSP URL template, '{'channel'}' is replaced by the channel number (0=main, 1=secondary). Examples — go2rtc/ffmpeg relay: rtsp://192.168.1.5:8554/doorlock (without the placeholder both cameras share this address) ; Dahua native: rtsp://admin:password@192.168.1.10:554/cam/realmonitor?channel='{'channel'}'&subtype=0 (note the replacement is 0/1; if the device numbers channels from 1, build two streams in go2rtc instead). When set, the camera entity hands it to the HA stream component and skips cloud streaming; leave empty = cloud mode.",
-          "rtsp_host": "The lock's LAN IP (with credentials below, used for CGI snapshot). Empty = pure cloud mode (recommended; no device RTSP needed).",
-          "rtsp_port": "RTSP port, default 554.",
-          "rtsp_username": "Device RTSP/CGI username, default admin.",
-          "rtsp_password": "Device RTSP/CGI password (device credential, unrelated to your LeChange app account).",
-          "rtsp_subtype": "0 = main stream (HD, default), 1 = sub stream (smooth). Only affects the RTSP/CGI direct path."
+          "stream_preview_osd": "Burn timestamp and channel name onto live preview/recordings and the live camera playback (default on; the timestamp runs in real time).",
+          "stream_preview_seconds": "Single live-preview capture length 3-60s (default 10). The device stays awake during capture."
         }
       }
     }

@@ -42,15 +42,10 @@ from .const import (
     CONF_CHANNEL_JSON,
     CONF_LOCK_STATE,
     CONF_STREAM_ENTRY,
-    CONF_RTSP_HOST,
-    CONF_RTSP_PORT,
-    CONF_RTSP_USERNAME,
-    CONF_RTSP_PASSWORD,
-    CONF_RTSP_URL,
-    CONF_RTSP_SUBTYPE,
     CONF_SECURITY_CODE,
     CONF_DEVICE_PASSWORD,
     CONF_CAMERA_AUTO_IMAGE,
+    CONF_ALARM_COUNT_MAX,
     CONF_SNAPSHOT_MIN_INTERVAL,
     CONF_SNAPSHOT_OSD,
     CONF_SNAPSHOT_OSD_ALPHA,
@@ -58,6 +53,7 @@ from .const import (
     CONF_CHANNEL_HOSTS,
     CONF_STREAM_PREVIEW_OSD,
     CONF_STREAM_PREVIEW_SECONDS,
+    DEFAULT_ALARM_COUNT_MAX,
     DEFAULT_CAMERA_AUTO_IMAGE,
     DEFAULT_SNAPSHOT_MIN_INTERVAL,
     DEFAULT_SNAPSHOT_OSD,
@@ -446,23 +442,75 @@ class LeChangeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders={"username": self._username},
         )
 
-    def _gt4_slider_url(self, path: str) -> str:
-        """解析完整可点击的滑块页 URL(外网 → 内网 → 云备份 → 任意可用)。
+    def _gt4_browser_base(self) -> str:
+        """浏览器当前访问 HA 的 origin(scheme://host[:port]), 取不到返回空串。
 
-        相对路径在 HA 前端不可点击; 用户需要完整 URL(手机/另一台电脑打开)。
-        全部不可用时回退相对路径(同源仍可用)。
+        ★ 配置流程由浏览器请求驱动(aiohttp request_context_middleware 维护
+        current_request ContextVar), 本方法在流程内同步调用时总能命中 —
+        用"用户浏览器正在用的地址"拼滑块页 URL 最可靠: 反代/HTTPS/X-Forwarded-Proto
+        由 aiohttp forwarded 中间件先归一化, 内外网 IP 无需猜测。
+        取不到(理论上不发生)或异常时返回空串, 由调用方走 get_url 降级链。
         """
+        try:
+            from homeassistant.helpers.current_request import current_request
+
+            request = current_request.get()
+        except Exception:  # noqa: BLE001 - 上下文缺失/版本差异属降级常态
+            return ""
+        if request is None:
+            return ""
+        try:
+            scheme = str(request.scheme or "").strip()
+            host = str(request.host or "").strip()
+            if scheme and host:
+                # host 已含非默认端口(Host 头), 如 192.168.0.98:8123
+                return f"{scheme}://{host}"
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
+    def _gt4_page_url(self, path: str) -> str:
+        """滑块页完整 URL: 浏览器当前地址 + 挂载路径(与配置页同源, 点击即达)。
+
+        浏览器 origin 取自流程请求自身(current_request), 用户浏览器能打开
+        配置页就一定能打开同源滑块页; 无请求上下文(异常时序)时走 get_url
+        阶梯, 全失败回退相对路径。
+
+        ★ get_url() 从未有过 path 形参(所有 HA 版本只返回 base URL)——
+        必须取 base 后拼接 path; 直接传 path= 会 TypeError 击穿 GT4 流程
+        (日志实录: get_url() got an unexpected keyword argument 'path')。
+        TypeError 一并捕获: 兜底未来版本形参增减, 让链条走到下一级降级。
+        """
+        browser_base = self._gt4_browser_base()
+        if browser_base:
+            return f"{browser_base}{path}"
         for kwargs in (
             {"allow_cloud": False, "prefer_external": True},
             {"allow_cloud": False, "prefer_external": False},
             {"allow_cloud": True, "prefer_external": True},
+            {"allow_cloud": True, "prefer_external": False},
             {},
         ):
             try:
-                return get_url(self.hass, path=path, **kwargs)
-            except NoURLAvailableError:
+                return f"{get_url(self.hass, **kwargs)}{path}"
+            except (NoURLAvailableError, TypeError):
                 continue
         return path
+
+    def _format_browser_link(self, path: str) -> str:
+        """滑块页链接: 原生 <a target="_blank"> 经占位符注入(新标签打开)。
+
+        ★ 实测结论: HA 前端对"与当前浏览同源"的 markdown 链接做 SPA 路由
+        接管(未知路由跳回首页), 仅"外部链接"才补 target=_blank — 前端的
+        外部链接判断不可依赖。正确做法(参考同类集成验证过的形态): 描述
+        占位符内容不转义, 直接注入原生 <a target="_blank"> — 浏览器级
+        新标签, 与 origin 无关; 链接 = 浏览器当前访问地址 + 路径, 与
+        配置页同源必然可达。
+        ⚠ 翻译模板必须保持纯文本: ICU 模板含 <a href=...> 会抛 INVALID_TAG,
+        HTML 只能经占位符进描述。
+        """
+        url = self._gt4_page_url(path).replace('"', "%22")
+        return f'<a href="{url}" target="_blank" rel="noopener">{url}</a>'
 
     # ------------------------------------------------------------- GT4
     async def async_step_gt4(self, user_input: Optional[dict] = None) -> FlowResult:
@@ -484,8 +532,35 @@ class LeChangeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         listener = self.hass.data[DOMAIN].get("gt4_listener")
         if listener is None:
             return self.async_abort(reason="gt4_unavailable")
+        # 当前挑战的滑块页相对路径(①首显与②未完成重显共用)
+        slider_path = f"/api/lechange/gt4/slides?token={self._gt4_token}"
         if user_input is not None:
-            # ② 等待滑块+短信完成(回调设置 _gt4_done); 超时 abort; 成功回到短信输入
+            # ② 用户点提交。
+            # ★ 滑块未完成就提交 → 立即带提示重显本表单(挑战/回调保持,
+            #   滑块页链接继续有效), 不再空等 300s(此前表现为按钮无限
+            #   转圈无反馈)。2s 容错窗吸收"滑块刚通过、POST 回传在途"竞态。
+            done = self._gt4_done
+            if done is None or not done.is_set():
+                if not listener.tuple_received(self._gt4_token):
+                    if done is not None:
+                        try:
+                            await asyncio.wait_for(done.wait(), timeout=2)
+                        except asyncio.TimeoutError:
+                            pass
+                    if (
+                        (self._gt4_done is None or not self._gt4_done.is_set())
+                        and not listener.tuple_received(self._gt4_token)
+                    ):
+                        return self.async_show_form(
+                            step_id="gt4",
+                            errors={"base": "gt4_not_done"},
+                            description_placeholders={
+                                "url": slider_path,
+                                "url_link": self._format_browser_link(slider_path),
+                            },
+                        )
+            # 四元组已回传 → 等待接力链(CheckGeeTest4/重发短信)完成;
+            # 通常事件已设置, 此处只兜底在途场景
             try:
                 if self._gt4_done is not None:
                     await asyncio.wait_for(self._gt4_done.wait(), timeout=300)
@@ -520,8 +595,9 @@ class LeChangeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="gt4",
             description_placeholders={
                 "url": slider_path,
-                # 完整可点击链接(HA 前端 description 支持 Markdown 渲染)
-                "url_link": f"[{slider_path}]({self._gt4_slider_url(slider_path)})",
+                # 原生 <a target="_blank"> 经占位符注入 — 点击弹新标签,
+                # 不依赖前端"外部链接才弹新标签"的判断(同源会被 SPA 接管)
+                "url_link": self._format_browser_link(slider_path),
             },
         )
 
@@ -725,7 +801,7 @@ def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
 
 
 class LeChangeOptionsFlowHandler(config_entries.OptionsFlow):
-    """Options flow: 设备密码体系 + 媒体/RTSP + 节流设置。"""
+    """Options flow: 设备密码体系 + 媒体/取图 + 节流设置(RTSP 输入框已移除)。"""
 
     def __init__(self, config_entry) -> None:
         super().__init__()
@@ -757,6 +833,11 @@ class LeChangeOptionsFlowHandler(config_entries.OptionsFlow):
                     CONF_SNAPSHOT_MIN_INTERVAL,
                     default=int(options.get(CONF_SNAPSHOT_MIN_INTERVAL, DEFAULT_SNAPSHOT_MIN_INTERVAL)),
                 ): vol.All(vol.Coerce(int), vol.Range(min=15, max=3600)),
+                # --- 告警信息最多显示条数(1-20; alarms 属性/latest_alarm 缓存) ---
+                vol.Optional(
+                    CONF_ALARM_COUNT_MAX,
+                    default=int(options.get(CONF_ALARM_COUNT_MAX, DEFAULT_ALARM_COUNT_MAX)),
+                ): vol.All(vol.Coerce(int), vol.Range(min=1, max=20)),
                 # --- 码流偏好(默认主码流; 子码流中继无数据时自动回退主码流) ---
                 vol.Optional(
                     CONF_SNAPSHOT_STREAM_ID,
@@ -787,38 +868,31 @@ class LeChangeOptionsFlowHandler(config_entries.OptionsFlow):
                 # --- 多通道布局/通道选择: 已移到设备页 select 实体(唯一入口,
                 #     动态读 entry.options, 避免双入口显示不同步) ---
                 # --- 本地通道地址(可选; 每行 通道号=局域网地址, 设备在网时优先) ---
+                # ★ 文本字段必须用 suggested_value 预填而非 default=:
+                #   HA 前端清空带 default= 的可选项后提交会省略键 → voluptuous
+                #   重新套 default(=旧值) → 永远清不掉(实测"无法留空保存")。
                 vol.Optional(
                     CONF_CHANNEL_HOSTS,
-                    default=str(options.get(CONF_CHANNEL_HOSTS, "")),
+                    description={"suggested_value": str(options.get(CONF_CHANNEL_HOSTS, ""))},
                 ): cv.string,
-                # --- 局域网 RTSP(可选覆盖) ---
-                vol.Optional(CONF_RTSP_URL, default=options.get(CONF_RTSP_URL, "")): cv.string,
-                vol.Optional(CONF_RTSP_HOST, default=options.get(CONF_RTSP_HOST, "")): cv.string,
-                vol.Optional(CONF_RTSP_PORT, default=int(options.get(CONF_RTSP_PORT, 554))): int,
-                vol.Optional(
-                    CONF_RTSP_USERNAME, default=options.get(CONF_RTSP_USERNAME, "admin")
-                ): cv.string,
-                vol.Optional(
-                    CONF_RTSP_PASSWORD, default=options.get(CONF_RTSP_PASSWORD, "")
-                ): cv.string,
-                vol.Optional(
-                    CONF_RTSP_SUBTYPE, default=int(options.get(CONF_RTSP_SUBTYPE, 0))
-                ): vol.In([0, 1]),
+                # --- 局域网 RTSP 输入框已整体移除(问题①: default 预填导致
+                #     无法清空保存; 且 rtsp_host/rtsp_url 有值会绕过云端链路,
+                #     电池锁场景极易配错成黑屏)。运行时对已存的 RTSP 配置仍然
+                #     兼容(camera.stream_source 照常读取), 但 options 保存是
+                #     整体替换 → 再次保存本表单会清掉旧 RTSP 值, 即"清空"。
+                #     直连需求改用上方「本地通道直连地址」(channel_hosts)。 ---
             }
         )
         if user_input is not None:
-            # ★ 设备密码: 留空 = 保持原值(回填合并视图旧值; 键缺失/空串
-            #   均回填)。[回滚记录] 曾短暂改为"留空=清空", 导致用户误清空
-            #   设备密码 → 流帧解密回退出厂安全码 → 截图损坏。设备密码是
-            #   功能性凭据(App 修改设备密码后的当前代), 表单不提供清空;
-            #   验证/重置走 lechange_door_lock.set_credentials 服务。
-            if not str(user_input.get(CONF_DEVICE_PASSWORD, "")).strip():
-                old = str(effective.get(CONF_DEVICE_PASSWORD, "")).strip()
-                if old:
-                    user_input[CONF_DEVICE_PASSWORD] = old
-                else:
-                    user_input.pop(CONF_DEVICE_PASSWORD, None)
-            # ★ 安全码不在表单(已移除) → 原样保留有效旧值(防整体替换丢失)
+            # ★ 设备密码: 留空 = 清空(显式空串写入 options)。
+            #   [变更记录] 曾为"留空=保持原值"(防误清空), 用户要求表单可
+            #   清空后改语义。运行时 media._cred 对 options 显式空串按
+            #   "用户已清空"处理 → 流帧解密回退安全码(未改过设备密码时
+            #   等价于原值)。★ 必须显式写空串而非弹键: 弹键会让 _cred
+            #   回落 entry.data 旧值, 永远清不掉。
+            user_input.setdefault(CONF_DEVICE_PASSWORD, "")
+            # ★ 安全码不在表单(已移除) → 原样保留有效旧值(防整体替换丢失;
+            #   显式清空/改写走 lechange_door_lock.set_credentials 服务)
             if CONF_SECURITY_CODE not in user_input:
                 old_sc = str(effective.get(CONF_SECURITY_CODE, "")).strip()
                 if old_sc:

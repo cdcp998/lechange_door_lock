@@ -54,7 +54,8 @@ CONF_CHANNEL_HOSTS = "channel_hosts"          # JSON dict: {"0": "192.168.1.10:5
 
 # --- 云端媒体(RTSV1 / 快照节流) --------------------------------------------
 CONF_CAMERA_AUTO_IMAGE = "camera_auto_image"   # 摄像头自动取图总开关
-DEFAULT_CAMERA_AUTO_IMAGE = False    # 默认关(取流/CGI 都耗电); 手动服务/按钮不受限
+DEFAULT_CAMERA_AUTO_IMAGE = True    # 默认开: 打开摄像头即自动唤醒拉流抽帧(用户要求);
+                                    # 关=零自动唤醒(仅显示缓存帧), 手动按钮/服务不受限
 CONF_SNAPSHOT_MIN_INTERVAL = "snapshot_min_interval"  # 门外截图最小间隔(秒)
 DEFAULT_SNAPSHOT_MIN_INTERVAL = 60   # 电池设备: 默认 60s 节流(取流自带唤醒)
 CONF_SNAPSHOT_STREAM_ID = "snapshot_stream_id"        # 取流码流: '1'主(默认)/'2'子
@@ -63,6 +64,8 @@ CONF_SNAPSHOT_OSD = "snapshot_osd"   # 门外截图 OSD(时间戳+通道名; 可
 DEFAULT_SNAPSHOT_OSD = True          # ★ 默认开; 用户可关
 CONF_SNAPSHOT_OSD_ALPHA = "snapshot_osd_alpha"        # OSD 底色不透明度 0-255
 DEFAULT_SNAPSHOT_OSD_ALPHA = 160     # ≈63% 黑, 半透明
+CONF_ALARM_COUNT_MAX = "alarm_count_max"  # 告警信息最多显示条数(1-20)
+DEFAULT_ALARM_COUNT_MAX = 20         # 默认 20(历史行为)
 # --- 实时预览 OSD(录制/预览视频流烧录, 独立开关, 可设置不添加) --------------
 CONF_STREAM_PREVIEW_OSD = "stream_preview_osd"        # 实时预览 OSD 开关
 DEFAULT_STREAM_PREVIEW_OSD = True    # 默认开(时间戳+通道名烧录); 可关
@@ -204,6 +207,7 @@ LOCK_STATE_OPENED_KEYS = {LOCK_STATE_OPENED, LOCK_STATE_AJAR}
 ALARM_LABEL_TYPE_NAMES = {
     "accessAlarm": "开门/出门事件",
     "wander": "徘徊",
+    "humanAlarm": "人体侦测",
 }
 
 # 开门记录 keyType 枚举 → 中文

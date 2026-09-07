@@ -20,6 +20,7 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
+    CONF_ALARM_COUNT_MAX,
     CONF_DEVICE_ID,
     CONF_DEVICE_NAME,
     CONF_API_HOST,
@@ -32,6 +33,7 @@ from .const import (
     CONF_SNAPKEY_CONFIG,
     CONF_TOKEN,
     CONF_USERNAME,
+    DEFAULT_ALARM_COUNT_MAX,
     DEFAULT_SNAPKEY_CONFIG,
     DOOR_SETTING_IDENTIFIERS,
     DOMAIN,
@@ -461,7 +463,9 @@ class LeChangeDataUpdateCoordinator(DataUpdateCoordinator):
                 valid = sort_records_by_time(
                     [a for a in alarms if isinstance(a, dict)]
                 )
-                data["alarms"] = valid[-20:]
+                # ★ 显示条数可配置(集成选项, 1-20; 用户要求)
+                count_max = self.alarm_count_max
+                data["alarms"] = valid[-count_max:]
                 data["latest_alarm"] = valid[-1] if valid else None
                 self._fire_new_alarms(data["alarms"])
         except ImouAPIError as err:
@@ -580,6 +584,7 @@ class LeChangeDataUpdateCoordinator(DataUpdateCoordinator):
             self._seen_alarm_ids = set(new_ids)
             self._alarm_seen_initialized = True
             return
+        fresh: list[dict] = []
         for alarm in alarms:
             alarm_id = alarm.get("alarmId")
             if alarm_id is None or alarm_id in self._seen_alarm_ids:
@@ -590,6 +595,42 @@ class LeChangeDataUpdateCoordinator(DataUpdateCoordinator):
             self.hass.bus.async_fire(
                 EVENT_PREFIX, {"type": "alarm", "alarm": payload}
             )
+            fresh.append(dict(alarm))
+        if fresh:
+            # ★ 告警触发门外截图(用户要求): 后台任务, 不阻塞轮询;
+            #   截图 URL 经 alarm 事件补发(alarm_snapshot_urls 字段)
+            self.hass.async_create_task(self._alarm_triggered_snapshot(fresh))
+
+    async def _alarm_triggered_snapshot(self, fresh_alarms: list[dict]) -> None:
+        """新告警 → 按「获取门外截图」设置采集+落盘 → 补发 URL 事件。
+
+        每条新告警各触发一次采集(不同时刻的报警各留各的画面);
+        完成后对每条告警补发 type=alarm 事件(同 alarmId, 附加
+        snapshot_url / snapshot_urls 字段) —— 自动化可以只监听
+        "type=alarm 且带 snapshot_url" 的事件直接拿图。
+        """
+        for alarm in fresh_alarms:
+            urls = await self.media.async_alarm_triggered_snapshot(
+                alarm, str(alarm.get("labelType") or "")
+            )
+            if not urls:
+                continue
+            payload = dict(alarm)
+            payload["device_id"] = self.device_id
+            payload["snapshot_url"] = urls[-1]
+            payload["snapshot_urls"] = urls
+            self.hass.bus.async_fire(
+                EVENT_PREFIX, {"type": "alarm", "alarm": payload}
+            )
+
+    @property
+    def alarm_count_max(self) -> int:
+        """告警信息最多显示条数(集成选项, 钳位 1-20; 用户要求可配置)。"""
+        opts = self.entry.options or {}
+        try:
+            return max(1, min(20, int(opts.get(CONF_ALARM_COUNT_MAX, DEFAULT_ALARM_COUNT_MAX))))
+        except (TypeError, ValueError):
+            return DEFAULT_ALARM_COUNT_MAX
 
     # -------------------------------------------------------- 属性文本语言
     @property

@@ -72,6 +72,7 @@ Object.defineProperty(navigator, 'userAgent', {
   <div>账号: <b>__ACCOUNT_LABEL__</b></div>
   <div id="captcha"></div>
   <div id="status">正在加载验证组件…</div>
+  <button id="showBtn" style="margin-top:12px; padding:6px 18px; display:none;">弹出滑块</button>
   <div id="result"></div>
 </div>
 <script>
@@ -92,36 +93,71 @@ Object.defineProperty(navigator, 'userAgent', {
     language: "zho",
     riskType: "ai"
   }, function (captcha) {
-    captcha.onReady(function () { setStatus("✔ 验证组件就绪, 请完成滑块", "#16a34a"); });
+    // ★ GT4 product=bind 模式组件默认隐藏, 必须显式 showCaptcha() 才弹出
+    //   (appendTo 是 GT3 API, GT4 没有 — 此前页面打开但滑块永不出现)
+    captcha.onReady(function () {
+      setStatus("✔ 验证组件就绪, 请完成滑块", "#16a34a");
+      try { captcha.showCaptcha(); } catch (e) { /* 弹出失败时用户可点按钮重试 */ }
+    });
     captcha.onSuccess(function (obj) {
-      var res = obj;               // {lot_number, captcha_output, pass_token, gen_time, captcha_id?}
-      setStatus("✔ 滑块通过, 回传给 HA …", "#2563eb");
-      fetch(ENDPOINT, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          lot_number: res.lot_number,
-          captcha_output: res.captcha_output,
-          pass_token: res.pass_token,
-          gen_time: res.gen_time,
-          captcha_id: res.captcha_id || CAPTCHA_ID,
-          verify_token: VERIFY_TOKEN,
-          usage: USAGE,
-          account_enc: ACCOUNT_ENC,
-          token: TOKEN
-        })
-      }).then(function (r) { return r.json(); }).then(function (j) {
+      // ★ GT4 取验证结果的正规姿势是 getValidate(): onSuccess 回调参数在
+      //   部分 gcaptcha4.js 版本里是 undefined(实测报 "Cannot read
+      //   properties of undefined (reading 'lot_number')"), 不能依赖 obj。
+      //   整个回传处理套 try/catch: 任何异常都显示在页面, 不再"卡在回传中"。
+      var res = null;
+      try { res = obj || captcha.getValidate(); } catch (e) { res = null; }
+      if (!res || !res.lot_number || !res.captcha_output ||
+          !res.pass_token || !res.gen_time) {
+        setStatus("✉ 滑块已通过但未取到验证数据, 请点击下方按钮重新验证", "#dc2626");
+        return;
+      }
+      try {
+        setStatus("✔ 滑块通过, 回传给 HA …", "#2563eb");
+        fetch(ENDPOINT, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            lot_number: res.lot_number,
+            captcha_output: res.captcha_output,
+            pass_token: res.pass_token,
+            gen_time: res.gen_time,
+            captcha_id: res.captcha_id || CAPTCHA_ID,
+            verify_token: VERIFY_TOKEN,
+            usage: USAGE,
+            account_enc: ACCOUNT_ENC,
+            token: TOKEN
+          })
+        }).then(function (r) { return r.json(); }).then(function (j) {
+          resultEl.style.display = "block";
+          if (j.ok) {
+            resultEl.textContent = "✔ 已回传 HA, 请回到 HA 点击提交(短信验证码将自动发送)";
+            resultEl.style.color = "#16a34a";
+          } else if (j.error && j.error.indexOf("stale") === 0) {
+            resultEl.textContent = "✉ 滑块页已过期: " + (j.error || "") + " (回到 HA 重新发起登录)";
+            resultEl.style.color = "#dc2626";
+          } else {
+            resultEl.textContent = "✉ 回传失败: " + (j.error || "未知原因");
+            resultEl.style.color = "#dc2626";
+          }
+        }).catch(function (e) {
+          resultEl.style.display = "block";
+          resultEl.textContent = "✉ 回传异常: " + e;
+          resultEl.style.color = "#dc2626";
+        });
+      } catch (e) {
         resultEl.style.display = "block";
-        resultEl.textContent = j.ok ? "✔ 已回传 HA, 请回到 HA 查看短信/登录状态" : "✉ 回传失败: " + (j.error || "");
-        resultEl.style.color = j.ok ? "#16a34a" : "#dc2626";
-      }).catch(function (e) {
-        resultEl.style.display = "block";
-        resultEl.textContent = "✉ 回传异常: " + e;
+        resultEl.textContent = "✉ 回传处理异常: " + e;
         resultEl.style.color = "#dc2626";
-      });
+      }
     });
     captcha.onError(function (e) { setStatus("验证组件错误: " + (e.msg || e.code || ""), "#dc2626"); });
-    captcha.appendTo("#captcha");
+    captcha.onClose(function () { setStatus("滑框已关闭, 点击下方按钮重新弹出", "#b45309"); });
+    // 兜底: 弹出失败/被误关时手动再次弹出
+    var showBtn = document.getElementById("showBtn");
+    showBtn.style.display = "inline-block";   // 组件就绪后常驻兜底入口
+    showBtn.onclick = function () {
+      try { captcha.showCaptcha(); } catch (e) { setStatus("弹出滑块失败: " + e, "#dc2626"); }
+    };
   });
 </script>
 </body>
@@ -226,6 +262,14 @@ class GT4TupleListener:
             self._on_tuple = None
             self._html_cache = None
 
+    def tuple_received(self, token: str) -> bool:
+        """该挑战是否已收到四元组回传(仅代表已收到, 不代表接力链完成)。
+
+        config_flow 提交分支用它区分"用户还没滑"与"滑了但接力在途":
+        前者立即提示先完成滑块, 后者才值得继续等待。
+        """
+        return bool(token) and token in self._dispatched
+
     # ------------------------------------------------------------- server(形态B)
     async def start(self) -> None:
         """Start standalone listener (idempotent). 容器部署需端口映射."""
@@ -280,20 +324,32 @@ class GT4TupleListener:
         need = ("lot_number", "captcha_output", "pass_token", "gen_time")
         ok = all(t.get(k) for k in need)
         token = str(t.get("token") or "").strip()
+        error = ""
         if ok and token:
             if token not in self._html_by_token:
                 _LOGGER.warning("GT4 tuple token not found (stale/unknown challenge)")
                 ok = False
+                error = ("stale/unknown token — 该滑块页来自旧挑战(流程已重建或 HA 已重启), "
+                         "请回到 HA 重新发起登录获取新滑块页")
             elif token in self._dispatched:
                 _LOGGER.warning("GT4 tuple already dispatched; ignoring replay")
                 ok = False
+                error = "tuple already used (replay) — 请重新完成滑块"
+        elif not ok:
+            error = "missing required tuple fields"
+        if not ok:
+            _LOGGER.warning("GT4 tuple rejected (%s): %s", error or "unknown", body[:120])
+        # ★ 响应禁止手动携带 Access-Control-Allow-Origin: HA 路径下视图
+        #   cors_allowed=True 由 aiohttp_cors 统一注入; 手动设置会触发
+        #   aiohttp_cors assertion(ACAO already present) → 未处理异常 →
+        #   ERR_EMPTY_RESPONSE → 浏览器 "Failed to fetch"(即使四元组已成功
+        #   派发, 页面也收不到回执)。独立监听(形态B, 无 aiohttp_cors)由
+        #   _handle_tuple 包装补头。
         resp = web.Response(
-            text='{"ok": ' + ("true" if ok else "false") + "}",
+            text=json.dumps({"ok": ok, "error": error or None}),
             content_type="application/json",
-            headers={"Access-Control-Allow-Origin": "*"},
         )
         if not ok:
-            _LOGGER.warning("GT4 tuple rejected: %s", body[:120])
             return resp
         t.setdefault("captcha_id", GT4_CAPTCHA_ID)
         t["age_min"] = round((time.time() - int(t["gen_time"])) / 60, 2) if str(t.get("gen_time", "")).isdigit() else None
@@ -324,6 +380,7 @@ class GT4TupleListener:
         return await self.handle_html_request(request)
 
     async def _handle_options(self, request) -> "web.Response":
+        """形态B(独立监听)预检响应(无 aiohttp_cors, 手动补全套 CORS 头)."""
         return web.Response(status=204, headers={
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "POST, OPTIONS",
@@ -331,7 +388,10 @@ class GT4TupleListener:
         })
 
     async def _handle_tuple(self, request) -> "web.Response":
-        return await self.handle_tuple_request(request)
+        """形态B(独立监听)包装: 补 CORS 头(无 aiohttp_cors, 页面可能异源)."""
+        resp = await self.handle_tuple_request(request)
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        return resp
 
 
 # ---------------------------------------------------------------------------

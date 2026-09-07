@@ -1,6 +1,9 @@
 """Tests for pure state-derivation helpers."""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
+
+import pytest
 
 from lechange_door_lock.state_utils import (
     build_usage_period,
@@ -213,6 +216,132 @@ class TestAlarmDisplay:
             "行为": "未知行为", "标题": "未知标题", "时间": "未知时间",
         }
         assert format_alarm_fields("garbage") == {}
+
+    def test_human_alarm_chinese_mapping(self):
+        """回归: humanAlarm → 人体侦测(i18n 映射, zh/en)."""
+        zh = format_alarm_fields({"labelType": "humanAlarm"}, "zh-CN")
+        assert zh["行为"] == "人体侦测"
+        en = format_alarm_fields({"labelType": "humanAlarm"}, "en")
+        assert en["Behavior"] == "Human detection"
+
+
+class TestAlarmCountMax:
+    """回归: 告警信息显示条数可配置(集成选项 alarm_count_max, 1-20)."""
+
+    def test_alarm_count_max_property_clamped(self):
+        from unittest.mock import MagicMock
+
+        from test_child_lock_race import _bare_coordinator
+
+        coord = _bare_coordinator()
+        coord.entry = MagicMock()
+        coord.entry.options = {}
+        assert coord.alarm_count_max == 20                 # 默认 20(历史行为)
+        coord.entry.options = {"alarm_count_max": 5}
+        assert coord.alarm_count_max == 5
+        coord.entry.options = {"alarm_count_max": 0}       # 下限钳 1
+        assert coord.alarm_count_max == 1
+        coord.entry.options = {"alarm_count_max": 99}      # 上限钳 20
+        assert coord.alarm_count_max == 20
+        coord.entry.options = {"alarm_count_max": "abc"}   # 非法 → 默认
+        assert coord.alarm_count_max == 20
+
+    def test_truncate_alarms_uses_configured_count(self):
+        """轮询缓存按配置条数截取最新 N 条(5 条告警, 配置 3 → 留 3)."""
+        from unittest.mock import MagicMock
+
+        from test_child_lock_race import _bare_coordinator
+
+        coord = _bare_coordinator()
+        coord.entry = MagicMock()
+        coord.entry.options = {"alarm_count_max": 3}
+        alarms = [
+            {"alarmId": i, "time": f"20260905T08233{i}"} for i in range(5)
+        ]
+        # 与 coordinator 内一致: 升序排序后取末尾 N 条(最新)
+        valid = sort_records_by_time(alarms)
+        kept = valid[-coord.alarm_count_max:]
+        assert [a["alarmId"] for a in kept] == [2, 3, 4]  # 最新 3 条
+
+
+class TestAlarmTriggeredSnapshot:
+    """回归: 新告警触发门外截图(按截图设置) + URL 经事件回传."""
+
+    def _coordinator(self):
+        import sys
+        from unittest.mock import AsyncMock, MagicMock
+
+        from test_child_lock_race import _bare_coordinator
+
+        coord = _bare_coordinator()
+        coord._seen_alarm_ids = set()
+        coord._alarm_seen_initialized = False
+        coord.media = MagicMock()
+        coord.media.async_alarm_triggered_snapshot = AsyncMock(
+            return_value=[
+                "/local/lechange_door_lock/DEV1/lechange_DEV1_alarm1_20260907_210000.jpg"
+            ]
+        )
+        # async_create_task 真正调度任务(测试内 await 收尾)
+        coord.hass.async_create_task = lambda coro: (
+            coord, asyncio.get_running_loop().create_task(coro))[1]
+        return coord
+
+    @pytest.mark.asyncio
+    async def test_new_alarm_fires_event_and_schedules_snapshot(self):
+        """新告警 → alarm 事件 + 后台联动截图任务(积压回放不触发)."""
+        coord = self._coordinator()
+        created = []
+        coord.hass.async_create_task = lambda coro: created.append(coro)
+
+        # 首轮: 建立基线(不触发)
+        coord._fire_new_alarms([{"alarmId": 1, "labelType": "humanAlarm"}])
+        coord.hass.bus.async_fire.assert_not_called()
+        assert created == []
+
+        # 次轮: 新告警 → alarm 事件 + 联动任务
+        coord._fire_new_alarms([
+            {"alarmId": 1, "labelType": "humanAlarm"},
+            {"alarmId": 2, "labelType": "accessAlarm"},
+        ])
+        fired = [
+            c.args[1] for c in coord.hass.bus.async_fire.call_args_list
+        ]
+        alarms = [f for f in fired if f.get("type") == "alarm"]
+        assert len(alarms) == 1 and alarms[0]["alarm"]["alarmId"] == 2
+        # 联动任务已调度(每批新告警一次)
+        assert len(created) == 1
+        await created[0]
+        coord.media.async_alarm_triggered_snapshot.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_alarm_snapshot_urls_attached_to_event(self):
+        """联动截图完成 → 补发带 snapshot_url/snapshot_urls 的 alarm 事件."""
+        coord = self._coordinator()
+        alarm = {"alarmId": 2, "labelType": "humanAlarm"}
+        await coord._alarm_triggered_snapshot([alarm])
+        fired = [c.args[1] for c in coord.hass.bus.async_fire.call_args_list]
+        snaps = [
+            f for f in fired
+            if f.get("type") == "alarm" and f["alarm"].get("snapshot_url")
+        ]
+        assert len(snaps) == 1
+        assert snaps[0]["alarm"]["snapshot_url"].startswith("/local/")
+        assert snaps[0]["alarm"]["alarmId"] == 2
+        # 联动截图收到 labelType(日志/调试用)
+        coord.media.async_alarm_triggered_snapshot.assert_awaited_once_with(
+            alarm, "humanAlarm"
+        )
+
+    @pytest.mark.asyncio
+    async def test_alarm_snapshot_failure_does_not_raise(self):
+        """采集失败(设备离线等) → 联动安静失败, 不拖垮告警事件."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        coord = self._coordinator()
+        coord.media.async_alarm_triggered_snapshot = AsyncMock(return_value=[])
+        await coord._alarm_triggered_snapshot([{"alarmId": 3}])
+        coord.hass.bus.async_fire.assert_not_called()
 
     def test_unknown_text_label_passthrough(self):
         line = format_alarm_line({
@@ -517,9 +646,37 @@ class TestI18n:
         assert normalize_lang("zh") == "zh-Hans"
         assert normalize_lang("en") == "en"
         assert normalize_lang("en-GB") == "en"
-        assert normalize_lang("de") == DEFAULT_LANG   # 未收录回退
-        assert normalize_lang("") == DEFAULT_LANG
-        assert normalize_lang(None) == DEFAULT_LANG
+        assert normalize_lang("de") is None           # 未收录(None → 回退默认)
+        assert normalize_lang("") is None
+        assert normalize_lang(None) is None
+
+    def test_catalogs_live_in_translations_dir(self):
+        """回归: 词映射统一在 translations/attributes.*.json(i18n.py 只是加载器).
+
+        - 两语言键集合完全一致(新增词条必须双语同步);
+        - zh-Hans 键数与文件内容一致(编辑器手工改文件即生效);
+        - available_langs 从文件扫描(非硬编码)。
+        """
+        import json
+        import os
+
+        from lechange_door_lock import i18n
+
+        tdir = os.path.join(
+            os.path.dirname(i18n.__file__), "translations"
+        )
+        zh_path = os.path.join(tdir, "attributes.zh-Hans.json")
+        en_path = os.path.join(tdir, "attributes.en.json")
+        assert os.path.exists(zh_path) and os.path.exists(en_path)
+        with open(zh_path, encoding="utf-8") as f:
+            zh_file = json.load(f)
+        with open(en_path, encoding="utf-8") as f:
+            en_file = json.load(f)
+        assert set(en_file) == set(zh_file)
+        assert i18n._load_catalog("zh-Hans") == zh_file  # 文件即目录(缓存加载)
+        assert set(i18n.available_langs()) >= {"zh-Hans", "en"}
+        # 缺失语言文件 → tr 回退 zh-Hans
+        assert i18n.tr("fr", "alarm.field.behavior") == "行为"
 
     def test_tr_fallback_chain(self):
         from lechange_door_lock.i18n import tr

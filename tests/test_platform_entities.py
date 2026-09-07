@@ -9,8 +9,9 @@ async_setup_entry 直接 TypeError → 整个 sensor 平台搭建失败,
 from __future__ import annotations
 
 import sys
+import time
 import types
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 # 沿用本文件族的最小 HA 桩(conftest 只注册了包路径, 不含 HA 模块)
 from test_config_flow_device_step import _install_ha_stubs  # noqa: E402
@@ -255,6 +256,181 @@ def test_other_platform_entities_constructible():
     for e in [*bs, *sw, *btn, *sel]:
         assert e._attr_unique_id and e._attr_translation_key, type(e).__name__
     assert cam._attr_unique_id == "DEV1_camera_0"
+
+
+@pytest.mark.asyncio
+async def test_camera_entity_live_stream_capture_path():
+    """回归(实体=实时取流抽帧): async_camera_image 走 async_live_channel_image,
+    不再走门外截图链路(async_cloud_snapshot); 自动取图关 → 只回缓存."""
+    from unittest.mock import AsyncMock
+
+    # 1) 自动取图开 → 实时取流抽帧(实体自己的通道)
+    coord = _fake_coordinator()
+    coord.entry.options = {"camera_auto_image": True}
+    coord.media = MagicMock()
+    coord.media.async_live_channel_image = AsyncMock(return_value=b"live-frame")
+    cam = camera.LeChangeCameraEntity(coord, "DEV1", "1")
+    img = await cam.async_camera_image()
+    assert img == b"live-frame"
+    coord.media.async_live_channel_image.assert_awaited_once_with("1")
+
+    # 2) 自动取图关 → 仅返回缓存帧, 绝不采流
+    coord2 = _fake_coordinator()
+    coord2.entry.options = {"camera_auto_image": False}
+    coord2.media = MagicMock()
+    coord2.media._last_channel_frames = {"1": (time.time(), b"cached-frame")}
+    coord2.media.async_live_channel_image = AsyncMock()
+    cam2 = camera.LeChangeCameraEntity(coord2, "DEV1", "1")
+    img2 = await cam2.async_camera_image()
+    assert img2 == b"cached-frame"
+    coord2.media.async_live_channel_image.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_button_press_feedback_picture_and_attrs(tmp_path):
+    """回归: 截图直接反馈到按钮 — entity_picture 指向 /local/ 最新截图,
+    attributes 提供 URL, www 目录落盘; 多张时 picture=最后一张."""
+    coord = _fake_coordinator()
+    coord.entry.options = {}
+    coord.media.async_doorfront_captures = AsyncMock(
+        return_value=[("0", b"jpeg-bytes-0"), ("1", b"jpeg-bytes-1")]
+    )
+    hass = MagicMock()
+    hass.config.path = lambda *parts: str(tmp_path.joinpath(*parts))
+
+    async def _exec(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    hass.async_add_executor_job = _exec
+
+    def _update_entry(entry, options=None, **_kw):
+        coord.entry.options = options or {}
+
+    hass.config_entries.async_update_entry = MagicMock(side_effect=_update_entry)
+    coord.hass = hass
+
+    btn = button.LeChangeSnapshotDoorButton(coord, "DEV1")
+    btn.hass = hass
+    btn.async_write_ha_state = MagicMock()
+
+    await btn.async_press()
+
+    # ★ entity_picture 指向 /local/ 最新截图(HA 直接显示图片的标准方法)
+    assert btn._attr_entity_picture and btn._attr_entity_picture.startswith(
+        "/local/lechange_door_lock/DEV1/"
+    )
+    assert "_ch1_" in btn._attr_entity_picture  # 多张 → 最后一张(带 _ch1)
+    # www 目录两张文件都落盘(单摄单图双通道各一张)
+    written = sorted(p.name for p in tmp_path.rglob("*.jpg"))
+    assert len(written) == 2
+    assert all("_ch0" in n or "_ch1" in n for n in written)
+    # attributes 提供 URL
+    attrs = btn.extra_state_attributes
+    assert attrs["last_snapshot_url"] == btn._attr_entity_picture
+    assert len(attrs["last_snapshot_urls"]) == 2
+    assert btn._attr_entity_picture in attrs["last_snapshot_urls"]
+    # 事件带 urls
+    evt = hass.bus.async_fire.call_args
+    assert evt.args[1]["count"] == 2 and len(evt.args[1]["urls"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_snapshot_button_restores_picture_after_restart():
+    """重启恢复: entity_picture 从持久化 options.last_snapshot_url 回填."""
+    coord = _fake_coordinator()
+    coord.entry.options = {"last_snapshot_url": "/local/lechange_door_lock/DEV1/x.jpg"}
+    btn = button.LeChangeSnapshotDoorButton(coord, "DEV1")
+    assert btn._attr_entity_picture == "/local/lechange_door_lock/DEV1/x.jpg"
+
+
+@pytest.mark.asyncio
+async def test_wake_up_button_triggers_live_capture_all_channels():
+    """回归: 唤醒按钮 → 设备在线后触发所有通道实时捕获(force), 帧回填缓存;
+    仍休眠 → 不采流."""
+    from unittest.mock import AsyncMock
+
+    # 1) 唤醒成功 → 双通道都实时捕获
+    coord = _fake_coordinator()
+    coord.data["channels"] = [
+        {"channelId": "0", "channelName": "猫眼"},
+        {"channelId": "1", "channelName": "辅摄"},
+    ]
+    coord.ensure_awake = AsyncMock(return_value=True)
+    coord.media.available_channels = MagicMock(return_value=["0", "1"])
+    coord.media.async_live_channel_image = AsyncMock(
+        side_effect=lambda ch, force=False: b"frame-" + ch.encode()
+    )
+    coord.hass = MagicMock()
+    btn = button.LeChangeWakeUpButton(coord, "DEV1")
+    btn.hass = coord.hass
+    await btn.async_press()
+    assert coord.media.async_live_channel_image.await_count == 2
+    # force=True 绕过节流(按钮语义即时抓拍)
+    assert all(
+        call.kwargs.get("force") is True
+        for call in coord.media.async_live_channel_image.await_args_list
+    )
+    fired = [c.args[1] for c in coord.hass.bus.async_fire.call_args_list]
+    assert any(f.get("type") == "wake_up" and f.get("captured_channels") == ["0", "1"]
+               for f in fired)
+
+    # 2) 仍休眠 → 不触发采流
+    coord2 = _fake_coordinator()
+    coord2.ensure_awake = AsyncMock(return_value=False)
+    coord2.media = MagicMock()
+    coord2.media.async_live_channel_image = AsyncMock()
+    coord2.hass = MagicMock()
+    btn2 = button.LeChangeWakeUpButton(coord2, "DEV1")
+    btn2.hass = coord2.hass
+    await btn2.async_press()
+    coord2.media.async_live_channel_image.assert_not_awaited()
+
+
+def test_camera_auto_image_default_on():
+    """回归: 打开摄像头即自动唤醒拉流 — camera_auto_image 默认开."""
+    from lechange_door_lock.const import DEFAULT_CAMERA_AUTO_IMAGE
+
+    assert DEFAULT_CAMERA_AUTO_IMAGE is True
+
+
+@pytest.mark.asyncio
+async def test_select_setup_gates_snapshot_selects_by_channel_count():
+    """回归: 单摄设备(1 通道)不创建截图通道/布局 select(无双摄/合成)."""
+    coord = _fake_coordinator()  # channels: 只有通道 0
+    coord.media.available_channels.return_value = ["0"]
+
+    hass = MagicMock()
+    entry = MagicMock()
+    entry.entry_id = "E1"
+    entry.data = {"device_id": "DEV1"}
+    hass.data = {"lechange_door_lock": {"E1": coord}}
+    added = []
+    await select_mod.async_setup_entry(hass, entry, added.extend)
+    keys = [e._attr_translation_key for e in added]
+    assert "work_mode" in keys
+    assert "snapshot_channels" not in keys  # ★ 单摄: 无通道选择
+    assert "snapshot_layout" not in keys    # ★ 单摄: 无布局/合成
+
+
+@pytest.mark.asyncio
+async def test_select_setup_keeps_snapshot_selects_for_dual_camera():
+    """双摄设备(2 通道)仍创建截图通道/布局 select."""
+    coord = _fake_coordinator()
+    coord.data["channels"] = [
+        {"channelId": "0", "channelName": "猫眼"},
+        {"channelId": "1", "channelName": "辅摄"},
+    ]
+    coord.media.available_channels.return_value = ["0", "1"]
+
+    hass = MagicMock()
+    entry = MagicMock()
+    entry.entry_id = "E1"
+    entry.data = {"device_id": "DEV1"}
+    hass.data = {"lechange_door_lock": {"E1": coord}}
+    added = []
+    await select_mod.async_setup_entry(hass, entry, added.extend)
+    keys = [e._attr_translation_key for e in added]
+    assert "snapshot_channels" in keys and "snapshot_layout" in keys
 
 
 def _ensure_entity_category_stub():

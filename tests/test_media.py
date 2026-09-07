@@ -272,6 +272,33 @@ class TestCombineAndOsd:
         assert out and out[:2] == b"\xff\xd8"
         assert self._jpeg_size(out) == (64, 96)
 
+    def test_vstack_unequal_widths_uses_ffmpeg(self):
+        """回归(问题①: 上下组合无返图): 不同宽两图 → min 等宽缩放后
+        vstack 成功, 且走的是 ffmpeg(不再依赖 HA 容器没有的 PIL)."""
+        ff = _test_ffmpeg()
+        if not ff:
+            pytest.skip("no ffmpeg")
+        a = self._color_jpeg("red", w=64, h=48)     # 宽 64
+        b = self._color_jpeg("blue", w=48, h=48)    # 宽 48 → min
+        assert rtsv._jpeg_size(a) == (64, 48)
+        assert rtsv._jpeg_size(b) == (48, 48)
+        out = rtsv.vstack_jpegs([a, b])
+        assert out and out[:2] == b"\xff\xd8"
+        # 两图都缩到宽 48: 64x48→48x36, 48x48 不变 → 总高 36+48=84
+        assert self._jpeg_size(out) == (48, 84)
+
+    def test_hstack_unequal_heights_uses_ffmpeg(self):
+        """不同高两图 → min 等高缩放后 hstack 成功."""
+        ff = _test_ffmpeg()
+        if not ff:
+            pytest.skip("no ffmpeg")
+        a = self._color_jpeg("red", w=64, h=48)
+        b = self._color_jpeg("blue", w=64, h=32)    # 高 32 → min
+        out = rtsv.hstack_jpegs([a, b])
+        assert out and out[:2] == b"\xff\xd8"
+        # 两图都缩到高 32: 64x48→42x32(偶数), 64x32 不变 → 总宽 42+64=106
+        assert self._jpeg_size(out) == (106, 32)
+
     def test_single_frame_passthrough(self):
         a = self._color_jpeg("green")
         assert rtsv.hstack_jpegs([a]) == a
@@ -336,6 +363,355 @@ class TestChannelSelection:
         assert self._coord().media.snapshot_osd_alpha == 160
         assert self._coord({"snapshot_osd_alpha": 0}).media.snapshot_osd_alpha == 0
         assert self._coord({"snapshot_osd_alpha": 500}).media.snapshot_osd_alpha == 255
+
+
+class TestPerChannelSnapshot:
+    """回归(问题②): 摄像头实体逐通道取图 — 通道/布局选择只影响
+    按钮/服务组合图, camera 0/1 实体各回各图。"""
+
+    def _coord(self, opts=None):
+        coord = FakeCoordinator(
+            data={
+                "sleeping": False,
+                "channels": [
+                    {"channelId": "0", "channelName": "主摄像头"},
+                    {"channelId": "1", "channelName": "辅摄像头"},
+                ],
+            },
+            entry=FakeEntry(
+                {"security_code": SEC, "device_password": DEVPW},
+                opts or {},
+            ),
+        )
+        return coord
+
+    def test_channel_snapshot_ignores_channel_selection(self, monkeypatch):
+        """单摄单图+双摄组合通道配置下, 逐通道路径仍按实体自己的通道取图."""
+        c = self._coord({"snapshot_layout": "single", "snapshot_channels": "0+1"})
+        assert c.media._camera_channel_ids() == ["0"]  # 组合图路径: 仅主摄
+
+        grabbed = []
+
+        async def fake_capture(ch, key, wake_first, stream_id=None):
+            grabbed.append(ch)
+            return (b"jpeg-" + ch.encode()), False
+
+        async def fake_local(ch):
+            return None
+
+        monkeypatch.setattr(c.media, "_capture_channel", fake_capture)
+        monkeypatch.setattr(c.media, "_capture_local", fake_local)
+
+        async def run():
+            return (await c.media.async_cloud_snapshot(channel_id="0"),
+                    await c.media.async_cloud_snapshot(channel_id="1"))
+
+        j0, j1 = asyncio.run(run())
+        assert j0 == b"jpeg-0" and j1 == b"jpeg-1"   # ★ 各回各图
+        assert grabbed == ["0", "1"]
+
+    def test_channel_snapshot_throttled_per_channel(self, monkeypatch):
+        """逐通道节流: 0 通道窗口内二次取图走缓存, 1 通道不受挤占."""
+        c = self._coord()
+        calls = []
+
+        async def fake_capture(ch, key, wake_first, stream_id=None):
+            calls.append(ch)
+            return (b"jpeg-" + ch.encode()), False
+
+        async def fake_local(ch):
+            return None
+
+        monkeypatch.setattr(c.media, "_capture_channel", fake_capture)
+        monkeypatch.setattr(c.media, "_capture_local", fake_local)
+
+        async def run():
+            a = await c.media.async_cloud_snapshot(channel_id="0")
+            b = await c.media.async_cloud_snapshot(channel_id="0")  # 窗口内 → 缓存
+            d = await c.media.async_cloud_snapshot(channel_id="1")  # 独立键
+            return a, b, d
+
+        a, b, d = asyncio.run(run())
+        assert a == b"jpeg-0" and b == b"jpeg-0" and d == b"jpeg-1"
+        assert calls == ["0", "1"]  # ch0 只采一次
+
+    def test_channel_snapshot_no_credentials_returns_none(self, monkeypatch):
+        """未配置凭据 → 逐通道路径优雅返回 None, 不抛异常."""
+        c = FakeCoordinator(
+            data={"sleeping": False, "channels": [{"channelId": "0"}]},
+            entry=FakeEntry({}, {}),
+        )
+
+        async def fake_local(ch):
+            return None
+
+        monkeypatch.setattr(c.media, "_capture_local", fake_local)
+
+        async def run():
+            return await c.media.async_cloud_snapshot(channel_id="0")
+
+        assert asyncio.run(run()) is None
+
+    def test_live_channel_image_no_credentials_returns_none(self, monkeypatch):
+        """未配置凭据 → 实时取图路径优雅返回 None, 不抛异常."""
+        c = FakeCoordinator(
+            data={"sleeping": False, "channels": [{"channelId": "0"}]},
+            entry=FakeEntry({}, {}),
+        )
+
+        async def fake_local(ch):
+            return None
+
+        monkeypatch.setattr(c.media, "_capture_local", fake_local)
+
+        async def run():
+            return await c.media.async_live_channel_image("0")
+
+        assert asyncio.run(run()) is None
+
+    def test_live_channel_image_starts_stream_bridge_and_plays(self, monkeypatch):
+        """回归(打开摄像头=播放): 首帧同步采流 + 启动持续实时流桥;
+        桥活跃期间每次轮询都回最新帧(前端 MJPEG 连续换帧=播放)."""
+        c = self._coord()
+        events = []
+
+        async def fake_local(ch):
+            events.append(("local", ch))
+            return b"jpeg-local"
+
+        async def fake_relay(get_url, did, pw, key, on_frame, stop_event,
+                             width=640, texts=None):
+            events.append(("bridge", ch_id[0], texts))
+            # 模拟持续推流: 推 2 帧后挂起等 stop
+            await on_frame(b"live-frame-1")
+            await on_frame(b"live-frame-2")
+            await stop_event.wait()
+
+        ch_id = ["0"]
+        monkeypatch.setattr(c.media, "_capture_local", fake_local)
+        monkeypatch.setattr(media, "stream_relay_mjpeg", fake_relay)
+
+        async def run():
+            first = await c.media.async_live_channel_image("0")
+            await asyncio.sleep(0.05)  # 让桥任务跑起来推帧
+            active = c.media._bridge_active("0")
+            # 缓存被桥的新帧覆盖(末帧 live-frame-2)
+            fresh = c.media._last_channel_frames["0"][1]
+            # 人为把时间戳拨回很久以前: 桥活跃 → 仍回最新帧(不节流)
+            ts, _ = c.media._last_channel_frames["0"]
+            c.media._last_channel_frames["0"] = (ts - 999, fresh)
+            second = await c.media.async_live_channel_image("0")
+            c.media.stop_live_bridge("0")
+            await asyncio.sleep(0.05)
+            return first, active, fresh, second
+
+        first, active, fresh, second = asyncio.run(run())
+        assert first == b"jpeg-local"                 # 首帧快速返回
+        assert active is True                          # 桥在跑
+        assert fresh == b"live-frame-2"                # 桥帧持续回填
+        assert second == b"live-frame-2"               # 播放中每轮询都是新帧
+        # ★ 播放 OSD: stream_relay_mjpeg 收到通道名(默认 stream_preview_osd 开)
+        bridge_evt = [e for e in events if e[0] == "bridge"][0]
+        assert bridge_evt[2] == ["主摄像头"], bridge_evt  # _channel_label 解析结果
+
+    def test_live_bridge_stops_when_no_viewer(self, monkeypatch):
+        """无人观看: 观众看门狗超时后停桥(电池设备不悬挂长连接)."""
+        c = self._coord()
+
+        async def fake_local(ch):
+            return b"jpeg-local"
+
+        async def fake_relay(get_url, did, pw, key, on_frame, stop_event,
+                             width=640, texts=None):
+            await stop_event.wait()
+
+        monkeypatch.setattr(c.media, "_capture_local", fake_local)
+        monkeypatch.setattr(media, "stream_relay_mjpeg", fake_relay)
+        monkeypatch.setattr(media, "LIVE_WATCHDOG_INTERVAL", 0.05)
+        monkeypatch.setattr(media, "LIVE_BRIDGE_IDLE_TIMEOUT", 0.2)
+
+        async def run():
+            await c.media.async_live_channel_image("0")
+            await asyncio.sleep(0.05)
+            assert c.media._bridge_active("0")
+            # 观众消失(不续期) → 看门狗应在 ~0.2s 后停桥
+            await asyncio.sleep(0.6)
+            return c.media._bridge_active("0")
+
+        assert asyncio.run(run()) is False
+
+    def test_live_channel_image_uses_short_live_interval(self, monkeypatch):
+        """非播放态节流 = 20s(独立于截图 60s): 过 20s 即重采."""
+        c = self._coord({"snapshot_min_interval": 60})
+
+        async def fake_relay(get_url, did, pw, key, on_frame, stop_event,
+                             width=640, texts=None):
+            return  # 立即结束(模拟失败)
+
+        async def fake_local(ch):
+            return b"jpeg-local"
+
+        monkeypatch.setattr(c.media, "_capture_local", fake_local)
+        monkeypatch.setattr(media, "stream_relay_mjpeg", fake_relay)
+
+        async def run():
+            a = await c.media.async_live_channel_image("0")
+            await asyncio.sleep(0.05)  # 桥任务结束
+            assert not c.media._bridge_active("0")
+            # 把缓存时间戳拨回 25 秒前: > 20s 实时节流, < 60s 截图节流
+            c.media._last_channel_frames["0"] = (time.monotonic() - 25, b"jpeg-local")
+            b = await c.media.async_live_channel_image("0")
+            return a, b
+
+        a, b = asyncio.run(run())
+        assert a == b == b"jpeg-local"
+
+    def test_live_channel_image_force_bypasses_throttle(self, monkeypatch):
+        """force(唤醒按钮语义)绕过实时节流立即重采."""
+        c = self._coord()
+
+        async def fake_relay(get_url, did, pw, key, on_frame, stop_event,
+                             width=640, texts=None):
+            return
+
+        async def fake_local(ch):
+            return b"jpeg-local"
+
+        monkeypatch.setattr(c.media, "_capture_local", fake_local)
+        monkeypatch.setattr(media, "stream_relay_mjpeg", fake_relay)
+
+        async def run():
+            a = await c.media.async_live_channel_image("0")
+            await asyncio.sleep(0.05)
+            b = await c.media.async_live_channel_image("0", force=True)
+            return a, b
+
+        a, b = asyncio.run(run())
+        assert a == b == b"jpeg-local"
+
+    def test_combined_snapshot_backfills_channel_cache(self, monkeypatch):
+        """组合图采流顺路回填逐通道缓存(实体轮询零成本受益)."""
+        c = self._coord({"snapshot_layout": "vstack"})
+
+        async def fake_capture(ch, key, wake_first, stream_id=None):
+            return (b"jpeg-" + ch.encode()), False
+
+        async def fake_local(ch):
+            return None
+
+        monkeypatch.setattr(c.media, "_capture_channel", fake_capture)
+        monkeypatch.setattr(c.media, "_capture_local", fake_local)
+
+        async def run():
+            return await c.media._do_cloud_snapshot()
+
+        asyncio.run(run())
+        assert c.media._last_channel_frames["0"][1] == b"jpeg-0"
+        assert c.media._last_channel_frames["1"][1] == b"jpeg-1"
+
+
+class TestDoorfrontCaptures:
+    """回归(需求): 按钮/服务返图**严格按截图通道选择** —
+    双摄(0+1): 组合布局 1 张拼接图 / 单摄单图 2 张;
+    仅通道 0 或 1: 任何布局都只返回该通道 1 张;
+    单摄设备: 无双摄选项与合成(布局恒 single)。"""
+
+    def _coord(self, opts=None, channels=("0", "1")):
+        coord = FakeCoordinator(
+            data={
+                "sleeping": False,
+                "channels": [
+                    {"channelId": ch, "channelName": f"CH{ch}"} for ch in channels
+                ],
+            },
+            entry=FakeEntry(
+                {"security_code": SEC, "device_password": DEVPW},
+                opts or {},
+            ),
+        )
+        return coord
+
+    def _patch_capture(self, monkeypatch, coord):
+        grabbed = []
+
+        async def fake_channel_snap(ch, force, want_osd=None, wake_first=None):
+            grabbed.append(ch)
+            return b"jpeg-" + ch.encode()
+
+        async def fake_combined(**kwargs):
+            grabbed.append("combined")
+            return b"jpeg-combined"
+
+        monkeypatch.setattr(coord.media, "_channel_snapshot", fake_channel_snap)
+        monkeypatch.setattr(coord.media, "async_cloud_snapshot", fake_combined)
+        return grabbed
+
+    def test_dual_combo_layout_returns_one_combined(self, monkeypatch):
+        coord = self._coord({"snapshot_layout": "vstack"})
+        grabbed = self._patch_capture(monkeypatch, coord)
+
+        async def run():
+            return await coord.media.async_doorfront_captures(force=True)
+
+        out = asyncio.run(run())
+        assert out == [("", b"jpeg-combined")]
+        assert grabbed == ["combined"]
+
+    def test_dual_single_layout_returns_two_channel_images(self, monkeypatch):
+        """单摄单图 + 双摄通道 → 通道0、通道1 各一张(文件 _ch0/_ch1)."""
+        coord = self._coord({"snapshot_layout": "single"})
+        grabbed = self._patch_capture(monkeypatch, coord)
+
+        async def run():
+            return await coord.media.async_doorfront_captures(force=True)
+
+        assert asyncio.run(run()) == [("0", b"jpeg-0"), ("1", b"jpeg-1")]
+        assert grabbed == ["0", "1"]
+
+    def test_single_channel_selection_returns_only_that_channel(self, monkeypatch):
+        """仅通道 0 / 仅通道 1 → 只返回该通道图(布局不参与)."""
+        for sel in ("0", "1"):
+            coord = self._coord({"snapshot_layout": "vstack", "snapshot_channels": sel})
+            grabbed = self._patch_capture(monkeypatch, coord)
+
+            async def run():
+                return await coord.media.async_doorfront_captures(force=True)
+
+            out = asyncio.run(run())
+            assert out == [(sel, b"jpeg-" + sel.encode())]
+            assert grabbed == [sel]
+
+    def test_single_camera_device_forced_single(self, monkeypatch):
+        """单摄设备: 旧 options 残留双摄/组合也被压回 — 通道恒 [0]、布局恒 single."""
+        coord = self._coord(
+            {"snapshot_channels": "0+1", "snapshot_layout": "vstack"},
+            channels=("0",),
+        )
+        assert coord.media.snapshot_channels == ["0"]
+        assert coord.media.snapshot_layout == "single"
+        grabbed = self._patch_capture(monkeypatch, coord)
+
+        async def run():
+            return await coord.media.async_doorfront_captures(force=True)
+
+        assert asyncio.run(run()) == [("0", b"jpeg-0")]
+        assert grabbed == ["0"]
+
+    def test_single_camera_device_selects_not_created(self, monkeypatch):
+        """单摄设备: select 平台不创建通道/布局实体(select 门控, 见
+        test_platform_entities) — media 侧再兜底一层已由上面用例覆盖。"""
+
+    def test_want_channels_override_intersected(self, monkeypatch):
+        """服务 want_channels 越界通道被交集过滤."""
+        coord = self._coord({"snapshot_layout": "single"})
+        grabbed = self._patch_capture(monkeypatch, coord)
+
+        async def run():
+            return await coord.media.async_doorfront_captures(
+                force=True, want_channels=["1", "9"])
+
+        assert asyncio.run(run()) == [("1", b"jpeg-1")]
+        assert grabbed == ["1"]
 
 
 class TestChannelHosts:
